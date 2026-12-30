@@ -13,7 +13,7 @@ public sealed class CompletionTests
     {
         var graph = new FakeGraph((batch, _) => batch switch
         {
-            1 => [new(200, null), new(403, null), new(429, null), new(200, null)],
+            1 => [new(200, null), new(403, null), new(400, null), new(200, null)],
             2 => [new(201, new JObject { ["id"] = "newId" }), new(404, null)],
             _ => throw new InvalidOperationException()
         });
@@ -46,10 +46,52 @@ public sealed class CompletionTests
         Assert.Equal("aa+/=", (string?)rows[1]["messageId"]);
         Assert.Equal("Failed", (string?)rows[1]["markStatus"]);
         Assert.Equal("NotAttempted", (string?)rows[1]["moveStatus"]);
-        Assert.Equal(429, (int)rows[2]["markHttpStatus"]!);
+        Assert.Equal(400, (int)rows[2]["markHttpStatus"]!);
         Assert.Equal("Succeeded", (string?)rows[3]["markStatus"]);
         Assert.Equal("Failed", (string?)rows[3]["moveStatus"]);
         Assert.Equal(404, (int)rows[3]["moveHttpStatus"]!);
+    }
+
+    [Fact]
+    public async Task ExhaustedThrottleStopsTheNextMoveBatchWithoutLosingSuccessfulRows()
+    {
+        var graph = new FakeGraph((_, requests) => requests.Select((_, i) => i == 0
+            ? new GraphResult(429, null)
+            : new GraphResult(201, new JObject { ["id"] = "moved" + i })).ToArray());
+        var result = await Completion.RunAsync(graph, Mailbox, new JObject
+        {
+            ["destinationFolderId"] = "archive", ["messageIds"] = Ids(21)
+        }, default);
+
+        Assert.Single(graph.Batches);
+        Assert.Equal(19, (int)result["successful"]!);
+        Assert.Equal(2, (int)result["failed"]!);
+        var rows = (JArray)result["results"]!;
+        Assert.Equal(429, (int)rows[0]!["moveHttpStatus"]!);
+        Assert.Equal("Failed", (string?)rows[0]!["moveStatus"]);
+        Assert.Equal("moved19", (string?)rows[19]!["movedMessageId"]);
+        Assert.Equal("NotAttempted", (string?)rows[20]!["moveStatus"]);
+    }
+
+    [Fact]
+    public async Task TokenFailureBeforeSendingLeavesUnsentMessagesNotAttempted()
+    {
+        var graph = new FakeGraph((batch, requests) => batch == 1
+            ? requests.Select(_ => new GraphResult(200, null)).ToArray()
+            : throw new MailException("IdentityUnavailable", 502));
+        var result = await Completion.RunAsync(graph, Mailbox, new JObject
+        {
+            ["messageIds"] = Ids(41), ["markAsRead"] = true
+        }, default);
+
+        Assert.Equal(2, graph.Batches.Count);
+        Assert.Equal(20, (int)result["successful"]!);
+        Assert.Equal(21, (int)result["failed"]!);
+        Assert.All(result["results"]!.Skip(20), row =>
+        {
+            Assert.Equal("NotAttempted", (string?)row["markStatus"]);
+            Assert.Null((int?)row["markHttpStatus"]);
+        });
     }
 
     [Fact]

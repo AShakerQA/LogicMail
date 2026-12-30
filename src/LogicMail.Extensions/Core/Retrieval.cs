@@ -61,7 +61,8 @@ internal static class Retrieval
             throw new MailException("InvalidInput");
 
         var senders = Strings(inputs, "senders", 320);
-        var subject = Text(inputs, "subjectContains", 256, "");
+        // Boundary spaces are part of the literal filter. Dropping them can select unrelated mail.
+        var subject = Text(inputs, "subjectContains", 256, "", trim: false);
         var limits = RetrievalLimits.Parse(inputs, connectionMB);
 
         var user = "/users/" + Uri.EscapeDataString(mailbox);
@@ -107,12 +108,15 @@ internal static class Retrieval
 
         var ids = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var visitedPages = new HashSet<string>(StringComparer.Ordinal);
         int scanned = 0;
         bool more = false;
         string? url = messages + query;
         for (int page = 0; url != null; page++)
         {
-            // Guard against repeated or empty continuations without failing a usable page.
+            // Empty pages can be valid. Refuse to request the same continuation twice.
+            if (!visitedPages.Add(url))
+                throw new MailException("InvalidGraphResponse", 502, "InvalidPageLink");
             if (page >= RetrievalLimits.MessageCeiling)
             {
                 more = true;
@@ -265,6 +269,10 @@ internal static class Retrieval
         var requests = urls.Select(url => new GraphRequest("GET", url)).ToArray();
         var results = await graph.BatchAsync(requests, ct);
         if (results.Count != requests.Length) throw InvalidResponse();
+        // A successful batch envelope can contain a permission error or throttled read.
+        var rejection = results.FirstOrDefault(r => r.Status is 401 or 403 or 429);
+        if (rejection != null)
+            throw new MailException(rejection.BatchRejected ? "GraphRequestFailed" : "GraphReadFailed", rejection.Status);
         if (results.Any(r => r.Status != 200)) throw new MailException("GraphReadFailed", 502);
         return results.Select(r => r.Body ?? throw InvalidResponse()).ToArray();
     }
@@ -355,13 +363,16 @@ internal static class Retrieval
         _ => throw new MailException("InvalidInput")
     };
 
-    private static string Text(JObject inputs, string key, int max, string fallback) =>
-        inputs[key] == null ? fallback : Validate(inputs[key]!, max);
+    private static string Text(JObject inputs, string key, int max, string fallback, bool trim = true) =>
+        inputs[key] == null ? fallback : Validate(inputs[key]!, max, trim);
 
-    private static string Validate(JToken value, int max)
+    private static string Validate(JToken value, int max, bool trim = true)
     {
-        if (value.Type != JTokenType.String || ((string?)value)?.Trim() is not { Length: > 0 } text
-            || text.Length > max || text.Any(char.IsControl)) throw new MailException("InvalidInput");
+        if (value.Type != JTokenType.String || (string?)value is not { } text)
+            throw new MailException("InvalidInput");
+        if (trim) text = text.Trim();
+        if (string.IsNullOrWhiteSpace(text) || text.Length > max || text.Any(char.IsControl))
+            throw new MailException("InvalidInput");
         return text;
     }
 

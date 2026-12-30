@@ -3,7 +3,7 @@ using Newtonsoft.Json.Linq;
 namespace LogicMail.Extensions.Core;
 
 internal sealed record GraphRequest(string Method, string Url, JObject? Body = null);
-internal sealed record GraphResult(int Status, JObject? Body);
+internal sealed record GraphResult(int Status, JObject? Body, bool BatchRejected = false);
 
 internal interface IGraph
 {
