@@ -13,7 +13,9 @@ LogicMail adds two built-in actions to **Azure Logic Apps Standard**. Retrieve f
 
 ## Find the actions
 
-After [registering the connector](docs/preview.md), select **Add an action**, search for `logicmail` and choose **LogicMail** under **Built-in**. Start with a trigger such as **Recurrence** or **Request**.
+After [registering the connector](docs/preview.md), start a workflow with a trigger such as **Recurrence** or **Request**. Select **Add an action**, search for `logicmail` and choose **Retrieve mailbox attachments** under **LogicMail**.
+
+<img src="docs/images/search.png" width="704" alt="The LogicMail search result lists Retrieve mailbox attachments and Complete mailbox processing as built-in actions." />
 
 | Action | When to use it | Microsoft Graph application permission |
 | --- | --- | --- |
@@ -54,7 +56,9 @@ Reads the oldest messages first. Each email’s matching files stay together. Th
 
 ### Parameters
 
-All retrieval parameters are optional. Omit unused fields. Use JSON booleans and numbers in code view.
+All retrieval parameters are optional. Under **Advanced parameters**, select **Show all** to see filters and size limits alongside the defaults shown below. In code view, use JSON booleans and numbers.
+
+<img src="docs/images/defaultConnector.png" width="560" alt="Retrieve defaults to 25 messages per page, a scan limit of 100 messages, up to 100 files, ordered delivery and 10 requests per Graph batch." />
 
 | Name | Key | Type | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -95,6 +99,10 @@ All retrieval parameters are optional. Omit unused fields. Use JSON booleans and
 Updates the supplied messages in groups of up to 20. Select at least one operation. If you select both, LogicMail marks each email as read before attempting to move it.
 
 ### Parameters
+
+In **Delivered message IDs**, select **Message IDs for delivery** from the dynamic content list. One selection passes the entire array. In the five-email example, setting **Mark as read** to **Yes** updates all five emails after the 20 uploads succeed.
+
+<img src="docs/images/completeMailbox.png" width="560" alt="Complete mailbox processing with the Message IDs for delivery array in Delivered message IDs and Mark as read set to Yes." />
 
 | Name | Key | Required | Type | Description |
 | --- | --- | --- | --- | --- |

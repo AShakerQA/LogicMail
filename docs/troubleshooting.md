@@ -61,7 +61,11 @@ Set the completion action’s retry policy to **None**. Reconcile uncertain chan
 
 ## Action errors
 
-Read `body.error.code` and, when present, `body.error.reason`. For example, a rejected page link returns the following response.
+In run history, open the failed action and select **Show raw outputs**. For a status such as `BadGateway`, check `body.error.code` and, when present, `body.error.reason` to identify the cause.
+
+<img src="images/badGateway.png" width="540" alt="A failed action shows BadGateway on the Parameters tab. Show raw outputs is next to Outputs." />
+
+For example, if LogicMail rejects a Graph next-page link, the response includes `InvalidPageLink`.
 
 ```json
 {
