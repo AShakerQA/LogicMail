@@ -8,7 +8,7 @@ Native mailbox ingestion connector for Azure Logic Apps Standard, supporting Mic
 
 **LogicMail.Extensions · 0.1.0-preview.1** · [Mailbox to Blob example](examples/README.md) · [MIT](LICENSE)
 
-Use two built-in actions with a destination connector of your choice. Keep delivery in the workflow so a failed upload can prevent a mailbox update.
+Use **Retrieve mailbox attachments** with the destination connector of your choice. Add **Complete mailbox processing** only if you want to update the mailbox after delivery.
 
 | Designer action | Operation ID | Result |
 |---|---|---|
@@ -106,6 +106,14 @@ The action accepts the following fields in `inputs.parameters`. Use native JSON 
 | `maxTotalBytes` | omitted | Byte limit, 1 up to the connection ceiling. Use only when `maxTotalSizeMB` is omitted |
 | `allowOutOfOrder` | false | Enable to skip an email that cannot fit and consider later eligible messages |
 | `batchSize` | 10 | 1–20 requests per retrieval batch |
+
+### Choose the right array in the designer
+
+If one email has three matching files, **Attachments** contains three items and **Message IDs for delivery** contains one ID. Retrieval leaves the email unchanged.
+
+1. In **For each**, select **Attachments** from Retrieve. The expression equivalent is `body('Retrieve_mailbox_attachments')?['attachments']` when using the default action name.
+2. Add your destination action inside the loop. For a Blob test with a known, unique filename, use **Upload blob to storage container**. Set **Blob name** to `item()?['fileName']` and **Content** to `base64ToBinary(item()?['contentBytes'])` in the expression editor. Use collision-safe names for real transfers.
+3. To update the mailbox, add **Complete mailbox processing** after the loop. Run it only when all required uploads succeeded. In **Delivered message IDs**, select **Message IDs for delivery** once. If the designer shows an item row, choose **Switch to input entire array** first. The equivalent expression is `body('Retrieve_mailbox_attachments')?['messageIds']`.
 
 ### Ordering and recurring runs
 

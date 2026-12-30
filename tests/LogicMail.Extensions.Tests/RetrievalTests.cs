@@ -349,6 +349,31 @@ public sealed class RetrievalTests
     }
 
     [Fact]
+    public async Task TwoFilesFromOneEmailProduceOneCompletionIdAndLeaveTheDeferredEmailAlone()
+    {
+        var marked = new List<string>();
+        var graph = new FakeGraph
+        {
+            Read = url => url.Contains('?')
+                ? Ok(url.Contains("/first/") ? Page(FileItem("a"), FileItem("b")) : Page(FileItem("c")))
+                : Ok(FileItem(url.Split('/').Last(), content: "QQ==")),
+            MarkRead = marked.Add
+        };
+        graph.Pages.Enqueue(Page(Message("first"), Message("later")));
+        var result = await Run(graph, new JObject { ["maxAttachments"] = 2 });
+        Assert.Equal(new[] { "a", "b" }, result["attachments"]!.Select(file => (string?)file["attachmentId"]));
+        Assert.Equal("first", (string?)Assert.Single(result["messageIds"]!));
+        Assert.Equal("later", (string?)Assert.Single(result["deferredMessages"]!)["messageId"]);
+        Assert.Empty(marked);
+
+        await Completion.RunAsync(graph, Mailbox, new JObject
+        {
+            ["messageIds"] = result["messageIds"], ["markAsRead"] = true
+        }, default);
+        Assert.Equal("first", Assert.Single(marked));
+    }
+
+    [Fact]
     public async Task FailedUploadsRemainEligibleAndSuccessfulRecurrencesDrainTenUnreadMessages()
     {
         var unread = Enumerable.Range(0, 10).Select(n => $"m{n}").ToList();

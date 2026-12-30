@@ -3,6 +3,7 @@ using Microsoft.Azure.Workflows.ServiceProviders.Abstractions;
 using Microsoft.WindowsAzure.ResourceStack.Common.Collections;
 using Microsoft.WindowsAzure.ResourceStack.Common.Swagger.Entities;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace LogicMail.Extensions;
 
@@ -65,9 +66,11 @@ public sealed partial class LogicMailServiceOperationsProvider
     {
         var service = GetService();
         yield return Action(Retrieve, "Retrieve mailbox attachments",
-            "Download matching file attachments from a bounded scan of one folder.", RetrievalInputs(), RetrievalBody());
+            "Use Attachments in a For each loop to process one file at a time. This action leaves mail unchanged.",
+            RetrievalInputs(), RetrievalBody());
         yield return Action(Complete, "Complete mailbox processing",
-            "Mark delivered messages as read or move them. Always check All succeeded.", CompletionInputs(), CompletionBody());
+            "After all files are delivered, mark their messages as read or move them. Check All succeeded.",
+            CompletionInputs(), CompletionBody());
 
         ServiceOperation Action(string name, string title, string description, SwaggerSchema inputs, SwaggerSchema body)
         {
@@ -115,8 +118,8 @@ public sealed partial class LogicMailServiceOperationsProvider
     private static SwaggerSchema Limit(string title, int initial, int maximum) =>
         new() { Type = SwaggerSchemaType.Integer, Title = title, Default = initial, Minimum = 1, Maximum = maximum };
 
-    private static SwaggerSchema ListOf(string title, SwaggerSchema item) =>
-        new() { Type = SwaggerSchemaType.Array, Title = title, Items = item };
+    private static SwaggerSchema ListOf(string title, SwaggerSchema item, string? hint = null) =>
+        new() { Type = SwaggerSchemaType.Array, Title = title, Items = item, Description = hint };
 
     private static SwaggerSchema RetrievalInputs() => ObjectSchema(new()
     {
@@ -156,8 +159,9 @@ public sealed partial class LogicMailServiceOperationsProvider
             ["messageId"] = Text("Message ID"), ["attachmentId"] = Text("Attachment ID"),
             ["fileName"] = Text("File name"), ["size"] = Number("File size in bytes"),
             ["contentBytes"] = Text("Base64 file content", "Use base64ToBinary for binary destinations.")
-        })),
-        ["messageIds"] = ListOf("Selected message IDs", Text("Message ID")),
+        }), "Use this array in For each. Each item contains one file and its source message ID."),
+        ["messageIds"] = ListOf("Message IDs for delivery", Text("Single message ID"),
+            "One ID per returned email. Pass this list to Complete mailbox processing after all files are delivered."),
         ["messagesScanned"] = Number("Messages scanned"), ["totalBytes"] = Number("Total bytes"),
         ["scanLimitReached"] = Flag("More mail beyond scan window"),
         ["capacityReached"] = Flag("Messages deferred by file or size limits"),
@@ -172,7 +176,14 @@ public sealed partial class LogicMailServiceOperationsProvider
 
     private static SwaggerSchema CompletionInputs() => ObjectSchema(new()
     {
-        ["messageIds"] = ListOf("Delivered message IDs", Text("Message ID")),
+        ["messageIds"] = new()
+        {
+            Type = SwaggerSchemaType.Array, Title = "Delivered message IDs", Items = Text("Single message ID"),
+            Description = "Select Message IDs for delivery from Retrieve mailbox attachments after all uploads succeed.",
+            // Item mode filters the picker to strings. Open the whole-array editor so
+            // the designer can bind Retrieve's messageIds once, outside the file loop.
+            Extensions = new() { ["x-ms-editor-options"] = new JObject { ["initialMode"] = "array" } }
+        },
         ["markAsRead"] = Flag("Mark as read", "Defaults to false. Select this or supply a destination."),
         ["destinationFolderId"] = Text("Destination folder ID", "Folder ID or well-known folder name.")
     }, "messageIds");

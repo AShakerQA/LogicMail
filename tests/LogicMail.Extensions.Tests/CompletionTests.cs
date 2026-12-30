@@ -118,6 +118,7 @@ public sealed class CompletionTests
     [InlineData("{messageIds:['1'],markAsRead:'true'}")]
     [InlineData("{messageIds:['1'],markAsRead:true,destinationFolderId:''}")]
     [InlineData("{messageIds:['1'],markAsRead:true,destinationFolderId:7}")]
+    [InlineData("{messageIds:[['1','2']],markAsRead:true}")]
     [InlineData("{messageIds:['1','..'],markAsRead:true}")]
     [InlineData("{messageIds:['1',2],markAsRead:true}")]
     [InlineData("{messageIds:['1',null],markAsRead:true}")]
