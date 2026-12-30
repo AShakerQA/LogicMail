@@ -1,171 +1,131 @@
 # LogicMail
 
+[![Preview](https://github.com/AShakerQA/LogicMail/actions/workflows/preview.yml/badge.svg)](https://github.com/AShakerQA/LogicMail/actions/workflows/preview.yml)
+[![License](https://img.shields.io/badge/license-MIT-purple)](LICENSE)
+
 <img align="left" src="docs/images/logicmail.png" width="64" height="64" alt="LogicMail envelope" />
 
-Native mailbox ingestion connector for Azure Logic Apps Standard, supporting Microsoft Graph attachment retrieval, configurable filtering, batching and bulk message processing.
+LogicMail adds two built-in actions to **Azure Logic Apps Standard**. Retrieve file attachments from a Microsoft 365 mailbox, deliver them with your choice of connector, then mark the source messages as read or move them. Both actions use Microsoft Graph v1.0 and the logic app’s managed identity.
 
 <br clear="left" />
 
-**LogicMail.Extensions · 0.1.0-preview.1** · [Mailbox to Blob example](examples/README.md) · [MIT](LICENSE)
+**LogicMail.Extensions · 0.1.0-preview.1** · [Install the preview](docs/preview.md) · [Try the sample](examples/README.md) · [Troubleshoot a run](docs/troubleshooting.md)
 
-Use **Retrieve mailbox attachments** with the destination connector of your choice. Add **Complete mailbox processing** only if you want to update the mailbox after delivery.
+## Find the actions
 
-| Designer action | Operation ID | Result |
-|---|---|---|
-| Retrieve mailbox attachments | `retrieveMailboxAttachments` | Matching file contents and distinct message IDs |
-| Complete mailbox processing | `completeMailboxProcessing` | Per-message results for marking as read, moving, or both |
+After [registering the connector](docs/preview.md), select **Add an action**, search for `logicmail` and choose **LogicMail** under **Built-in**. Start with a trigger such as **Recurrence** or **Request**.
 
-This preview uses the public Microsoft Graph v1.0 endpoint. Tests use synthetic messages. Real managed identity, designer discovery, Graph behaviour and delivery still need verification on the intended Azure host. There are no triggers, background jobs or hosted services in the package.
+| Action | When to use it | Microsoft Graph application permission |
+| --- | --- | --- |
+| [Retrieve mailbox attachments](#retrieve-mailbox-attachments) | Read matching files and get the IDs of the emails they came from. The mailbox stays unchanged. | [Mail.Read](https://learn.microsoft.com/graph/api/attachment-get) |
+| [Complete mailbox processing](#complete-mailbox-processing) | After delivery, mark the emails as read, move them to another folder or do both. | [Mail.ReadWrite](https://learn.microsoft.com/graph/api/message-move) |
 
-## Build the preview
+## Create a connection
 
-Use the .NET 10 SDK selected by `global.json` and Python 3. The extension targets .NET 8. The sample and tests target .NET 10. The Workflows SDK restores several gigabytes on a clean machine.
+Choose a connection name and configure the fields below. Reuse the same connection for both actions so they operate on the same mailbox.
 
-```sh
-dotnet test LogicMail.sln -c Release
-python3 tests/test_sample.py
-dotnet build examples/LogicApp -c Release
-dotnet pack src/LogicMail.Extensions -c Release -o artifacts/feed
-python3 scripts/check_preview.py
-```
+| Name | Key | Required | Type | Default | Description |
+| --- | --- | --- | --- | --- | --- |
+| **Mailbox** | `mailbox` | Yes | string | — | User principal name (UPN) or directory object ID of the mailbox. |
+| **Managed identity** | `managedIdentityResourceId` | No | string | System-assigned | Choose an identity attached to the logic app. For a user-assigned identity, the designer stores its full Azure resource ID. |
+| **Maximum payload (MB)** | `maxPayloadMB` | No | integer | `50` | Total decoded file content per retrieval, from 1 to 50 decimal MB. |
 
-The **LogicMail-preview** CI artifact contains the NuGet package and the verified `LogicMail.Extensions.dll`. The DLL requires a compatible Standard host with dependencies and startup registration.
+Limit mailbox access using [Exchange Online application RBAC](https://learn.microsoft.com/exchange/permissions-exo/application-rbac). Check existing Microsoft Entra grants too. A broader grant can still permit access to other mailboxes. Sender and subject filters only select messages.
 
-The last command installs the local package into a temporary copy of the sample, checks the DLL hash and verifies a single startup entry in `bin/extensions.json`. No publishing or Azure credentials are involved. The pinned SDK can produce MSB3246 for its bundled `sentsepall.dll` and NETSDK1188 for ICU resource locales. Verify the host before use.
+For file-based deployment, see [Configure connections.json](docs/preview.md#configure-connectionsjson).
 
-For the quickest trial, build the [sample project](examples/LogicApp/LogicApp.csproj) directly. For a package-based Standard project, add `artifacts/feed` as a local NuGet source and use the exact version below in place of the project reference. Build and deploy the whole compatible application, including its dependencies and generated registration metadata.
+## Build a workflow
 
-```xml
-<PackageReference Include="LogicMail.Extensions" Version="[0.1.0-preview.1]" />
-```
+Suppose five emails each contain four matching CSVs. **Attachments** gives you 20 files to deliver. **Message IDs for delivery** gives you five emails to update.
 
-## Connect a test mailbox
+1. Add **Retrieve mailbox attachments**. Under **Allowed extensions**, enter `.csv`.
+2. Add **For each** and select **Attachments** from Retrieve. Put the destination action inside the loop. For binary content, use `base64ToBinary(item()?['contentBytes'])` in the expression editor.
+3. Add **Complete mailbox processing** **after** the loop. Set **Run after** to require the loop to succeed. In **Delivered message IDs**, select **Message IDs for delivery** once. Choose **Yes** for **Mark as read**.
+4. Add a **Condition** on **All succeeded**. If it is false, use the per-message results to determine which updates need attention.
 
-Choose **Built-in → LogicMail → Retrieve mailbox attachments** and create a connection. Choose a name, then configure the three fields below. Both actions can reuse the same connection. Authentication belongs to the connection. The Graph audience is fixed.
-
-| Field | What to enter |
-|---|---|
-| Mailbox | The test mailbox's UPN or directory object ID |
-| Managed identity | Select the system-assigned identity or the name of a user-assigned identity attached to the Standard app |
-| Maximum payload (MB) | Optional ceiling for decoded files per run, from 1 to 50 decimal MB |
-
-The [designer's identity picker](https://github.com/Azure/LogicAppsUX/blob/main/libs/designer/src/lib/ui/panel/connectionsPanel/createConnection/formInputs/universalConnectionParameter.tsx#L96-L103) uses [the app's attached identities](https://github.com/Azure/LogicAppsUX/blob/main/libs/logic-apps-shared/src/utils/src/lib/helpers/connections.ts#L240-L260). Check the selected identity before saving, especially when the app has multiple identities. If none appear, check the assignments on the Logic App and reopen the designer. LogicMail makes no subscription listing requests.
-
-**Updating the previous binary preview.** The startup registration and assembly version are unchanged. In a compatible dev app, keep a backup of the previous deployment, deploy the updated DLL through your existing deployment process, then reopen the designer after the host loads. Create a fresh connection if the earlier one saved a single `AdditionalParameters` field. Check the saved identity before running a read-only test. The portal version and the app's identity permissions still need live verification.
-
-### Configuring a connection through deployment
-
-For system-assigned authentication, merge this entry under `serviceProviderConnections` in `connections.json`. Preserve existing connections.
-
-```json
-{
-  "logicMail": {
-    "displayName": "Test mailbox",
-    "parameterSetName": "connectionString",
-    "parameterValues": {
-      "mailbox": "@appsetting('LogicMail_Mailbox')",
-      "maxPayloadMB": 50
-    },
-    "serviceProvider": { "id": "/serviceProviders/logicMail" }
-  }
-}
-```
-
-For a user-assigned identity, add `managedIdentityResourceId` to `parameterValues` with its full resource ID. For example, a Terraform template can supply the identity resource's `.id` output. The designer saves this value when a user-assigned identity is selected.
-
-```json
-{
-  "mailbox": "@appsetting('LogicMail_Mailbox')",
-  "managedIdentityResourceId": "/subscriptions/12345678-1111-2222-3333-123456789abc/resourceGroups/example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/mail-reader",
-  "maxPayloadMB": 50
-}
-```
-
-The earlier `managedIdentityClientId` GUID setting remains valid for existing deployments. Supply only one identity field. For system-assigned authentication omit both fields entirely. An invalid or conflicting selection fails before any Graph call. The connector never falls back to another credential.
-
-The default 50 MB ceiling is a LogicMail preview guardrail. Choose a lower ceiling for hosts with less memory or tighter downstream limits.
-
-Use a dedicated test mailbox with **Mail.Read** access. Enable **Mail.ReadWrite** only to test completion. Scope access using [Exchange Online application RBAC](https://learn.microsoft.com/graph/auth-limit-mailbox-access). Review existing organisation-wide grants since permissions are additive. The mailbox field and sender filter are configuration, not access controls.
+> [!IMPORTANT]
+> Completion updates the entire email, including any attachments excluded by your filters. If an upload fails, leave the message eligible for another run. The [Mailbox to Blob sample](examples/README.md) shows how to stop after an upload failure and avoid marking those emails as read.
 
 ## Retrieve mailbox attachments
 
-The action accepts the following fields in `inputs.parameters`. Use native JSON booleans, numbers and arrays, including when rendering the workflow with Terraform. Omit unused fields.
+**Operation ID** `retrieveMailboxAttachments`
 
-| Parameter | Default | Behaviour |
-|---|---|---|
-| `folderId` | `inbox` | Folder ID or well-known name within the configured mailbox |
-| `unreadOnly` | true | Apply an unread filter on Graph |
-| `excludeInline` | true | Use the Graph attachment filter and skip inline files |
-| `senders` | [] | Exact From addresses, case-insensitive |
-| `subjectContains` | omitted | Case-insensitive literal substring, up to 256 characters |
-| `allowedExtensions` | [] | Case-insensitive suffixes such as `[".csv",".xlsx"]` |
-| `pageSize` | 25 | 1–100 messages per page |
-| `maxMessages` | 100 | 1–500 messages scanned before local filters |
-| `maxAttachments` | 100 | 1–500 matching files returned per run |
-| `maxTotalSizeMB` | omitted | Optional lower size limit, 1 MB up to the connection ceiling. 1 MB = 1,000,000 bytes |
-| `maxTotalBytes` | omitted | Byte limit, 1 up to the connection ceiling. Use only when `maxTotalSizeMB` is omitted |
-| `allowOutOfOrder` | false | Enable to skip an email that cannot fit and consider later eligible messages |
-| `batchSize` | 10 | 1–20 requests per retrieval batch |
+Reads the oldest messages first. Each email’s matching files stay together. The action skips embedded messages and reference attachments.
 
-### Choose the right array in the designer
+### Parameters
 
-If one email has three matching files, **Attachments** contains three items and **Message IDs for delivery** contains one ID. Retrieval leaves the email unchanged.
+All retrieval parameters are optional. Omit unused fields. Use JSON booleans and numbers in code view.
 
-1. In **For each**, select **Attachments** from Retrieve. The expression equivalent is `body('Retrieve_mailbox_attachments')?['attachments']` when using the default action name.
-2. Add your destination action inside the loop. For a Blob test with a known, unique filename, use **Upload blob to storage container**. Set **Blob name** to `item()?['fileName']` and **Content** to `base64ToBinary(item()?['contentBytes'])` in the expression editor. Use collision-safe names for real transfers.
-3. To update the mailbox, add **Complete mailbox processing** after the loop. Run it only when all required uploads succeeded. In **Delivered message IDs**, select **Message IDs for delivery** once. If the designer shows an item row, choose **Switch to input entire array** first. The equivalent expression is `body('Retrieve_mailbox_attachments')?['messageIds']`.
+| Name | Key | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| **Folder ID** | `folderId` | string | `inbox` | Folder ID or [well-known folder name](https://learn.microsoft.com/graph/api/resources/mailfolder#well-known-folder-names). |
+| **Unread only** | `unreadOnly` | boolean | `true` | Select unread messages. Retrieval leaves their read state unchanged. |
+| **Exclude inline files** | `excludeInline` | boolean | `true` | Skip inline files such as signature images. |
+| **Allowed extensions** | `allowedExtensions` | string[] | `[]` | Up to 100 case-insensitive suffixes, including the dot. For example, `[".csv", ".xlsx"]`. |
+| **From addresses** | `senders` | string[] | `[]` | Up to 100 exact From addresses. Case is ignored. |
+| **Subject contains** | `subjectContains` | string | — | Case-insensitive literal substring, up to 256 characters. Spaces count, so `"Invoice "` matches `Invoice 42` and excludes `InvoiceSummary`. |
+| **Messages per page** | `pageSize` | integer | `25` | 1–100 messages per Graph page. |
+| **Maximum messages to scan** | `maxMessages` | integer | `100` | 1–500 messages per run, counted before local filters. |
+| **Maximum files** | `maxAttachments` | integer | `100` | 1–500 matching files per run. |
+| **Maximum file content per run (MB)** | `maxTotalSizeMB` | integer | Connection limit | 1 MB up to the connection limit. One MB is 1,000,000 bytes. |
+| **Maximum file content per run (bytes)** | `maxTotalBytes` | integer | Connection limit | Use a byte count instead of `maxTotalSizeMB`. Set at most one size limit. |
+| **Allow out-of-order delivery** | `allowOutOfOrder` | boolean | `false` | Allow later messages to pass one that cannot fit. |
+| **Requests per Graph batch** | `batchSize` | integer | `10` | 1–20 requests per batch for metadata or file content. |
 
-### Ordering and recurring runs
+### Returns
 
-LogicMail asks Graph for messages in ascending `receivedDateTime` order. Graph determines the order of ties. The connector follows same-collection page links within the scan budget and keeps each email's matching files together. Embedded messages and reference attachments are skipped. Exact fits are accepted. A full run returns the files selected so far and only their distinct `messageIds`.
+| Name | Path | Type | Description |
+| --- | --- | --- | --- |
+| **Attachments** | `body.attachments` | object[] | One item per matching file. Each has `messageId`, `attachmentId`, `fileName`, `size` in bytes and Base64 `contentBytes`. |
+| **Message IDs for delivery** | `body.messageIds` | string[] | Distinct IDs of emails with files in this result. Pass the array to Complete after successful delivery. |
+| **Messages scanned** | `body.messagesScanned` | integer | Number of messages examined before local filtering. |
+| **Total bytes** | `body.totalBytes` | integer | Actual decoded bytes returned. |
+| **More mail beyond scan window** | `body.scanLimitReached` | boolean | More pages or messages were available when scanning stopped. |
+| **Messages deferred by file or size limits** | `body.capacityReached` | boolean | At least one matching email could not fit. |
+| **More mail to check** | `body.hasMoreMessages` | boolean | Either the scan limit or a capacity limit was reached. |
+| **Deferred messages** | `body.deferredMessages` | object[] | Known deferrals with `messageId`, `attachmentCount`, estimated `totalBytes` and `reason`. |
+| **Known deferred files** | `body.attachmentsDeferred` | integer | Matching files in the known deferred messages. |
 
-For example, set `maxTotalSizeMB` to 25. Three emails arrive in order with 15, 12 and 4 MB of matching files. With successful delivery and completion after each run, the two modes behave as follows.
-
-| Setting | First run | Next run |
-|---|---|---|
-| Default `allowOutOfOrder: false` | 15 MB | 12 MB, then 4 MB |
-| Opt-in `allowOutOfOrder: true` | 15 MB, then 4 MB | 12 MB |
-
-For ordered delivery, serialize workflow runs and destination writes. Call **Complete mailbox processing** only after all required files have been delivered. With `unreadOnly: true`, mark the delivered messages as read or move them out of the source folder. Unacknowledged messages remain eligible on the next recurrence. Repeated delivery is possible after failures. Use stable destination keys and one consumer per folder. The [test workflow](examples/README.md) keeps mailbox writes off until explicitly enabled.
-
-**A single message can block the queue.** Five files with a combined Graph size of 25 MB fit exactly in an empty 25 MB run. A larger group stays unread and blocks later mail in ordered mode until you raise the limit or handle that email separately. The connector never acknowledges a subset of a message.
-
-### Output and diagnostics
-
-The body contains `messagesScanned`, `totalBytes`, `messageIds` and `attachments`. Each file has `messageId`, `attachmentId`, `fileName`, `size` in decoded bytes and `contentBytes` in Base64. Treat mail and filenames as untrusted. Protect run history, use secure inputs and outputs, and avoid using filenames as destination paths.
-
-- `scanLimitReached` signals more mail beyond the scan window. `capacityReached` signals a known deferral. `hasMoreMessages` is true if either applies.
-- `deferredMessages` lists known deferrals with `messageId`, `attachmentCount`, `totalBytes` and `reason`. Here `totalBytes` is the sum of Graph's estimates for the files that remain undownloaded. `attachmentsDeferred` counts their matching files. Ordered selection stops at the first deferral, so these counts exclude unexamined mail.
-- `ByteLimit` and `AttachmentLimit` indicate that the message can fit in a fresh run. `MessageTooLarge` and `TooManyAttachments` require different limits or separate handling.
-
-Each run starts at the first page. There is no persistent cursor. Unmatched mail can fill the scan window. Monitor repeated runs with no progress and avoid looping solely on `hasMoreMessages`.
-
-### Content limits
-
-LogicMail reserves space using Graph's attachment sizes before downloading. These can include [attachment property overhead](https://learn.microsoft.com/en-us/office/client-developer/outlook/mapi/pidtagattachsize-canonical-property). A message near the limit may be deferred even if the raw files would fit. Allow a margin when setting a limit. The returned file `size` and top-level `totalBytes` count actual decoded bytes.
-
-Small files share JSON batches of up to 2 MB of reserved file content. Larger files use individual Graph `/$value` downloads. LogicMail checks Base64, enforces the raw HTTP `Content-Length` when present and rejects any file exceeding its reservation. Failed downloads return no completion IDs. Each Graph JSON response is limited to 16 MiB. The returned Base64 payload is buffered in memory and takes roughly one third more space than the raw files, plus metadata.
+[Code view and raw outputs](docs/reference.md#retrieve-mailbox-attachments) · [Ordering and capacity limits](docs/troubleshooting.md#messages-are-deferred)
 
 ## Complete mailbox processing
 
-Pass `messageIds` only after confirming delivery of **every required file** for those messages. Enable `markAsRead`, supply a `destinationFolderId` (ID or well-known folder), or do both. The action validates at most 500 supplied IDs, deduplicates case-sensitively, and accepts an empty array as a no-op when a mode is selected.
+**Operation ID** `completeMailboxProcessing`
 
-```json
-{
-  "messageIds": "@body('Retrieve')['messageIds']",
-  "markAsRead": true,
-  "destinationFolderId": "archive"
-}
-```
+Updates the supplied messages in groups of up to 20. Select at least one operation. If you select both, LogicMail marks each email as read before attempting to move it.
 
-Moves act on the entire email, including excluded attachments. If requested, marking happens first. Only successful marks proceed to move. The two writes are independent. A failed move can leave a read email in the original folder.
+### Parameters
 
-**Check `allSucceeded` even when the action succeeds.** The response includes `successful`, `failed` and `results` with original and moved IDs, mark and move statuses and available HTTP codes. Status values are `Succeeded`, `Failed`, `Unknown`, `NotRequested` and `NotAttempted`. Lost responses may mean Graph applied a change. Disable automatic action retries for completion, reconcile ambiguous outcomes and retry only outstanding work. A move can change the message ID. This connector provides no distributed transaction or exactly-once guarantee.
+| Name | Key | Required | Type | Description |
+| --- | --- | --- | --- | --- |
+| **Delivered message IDs** | `messageIds` | Yes | string[] | Select **Message IDs for delivery** from Retrieve. Supply up to 500 IDs. Duplicate IDs count once after validation. An empty array makes no writes. |
+| **Mark as read** | `markAsRead` | No | boolean | Set to `true` to mark each email as read. Defaults to `false`. |
+| **Destination folder ID** | `destinationFolderId` | No | string | Move messages to a folder in the same mailbox. Use its ID or a well-known name such as `archive`. |
 
-## Measure a run
+### Returns
 
-Both actions expose `graphHttpAttempts` and `graphOperationAttempts`. They count attempted Graph sends and the operations inside them, including retries. They exclude identity and destination calls. Each action has a 90-second cancellation budget. For HTTP 429, the connector respects Retry-After within that budget and retries up to twice at each level. It resubmits only throttled batch members. Independent runs may still contend for mailbox capacity.
+| Name | Path | Type | Description |
+| --- | --- | --- | --- |
+| **All succeeded** | `body.allSucceeded` | boolean | True when every requested operation succeeded for every supplied message. |
+| **Successful messages** | `body.successful` | integer | Number of distinct messages fully updated. |
+| **Incomplete messages** | `body.failed` | integer | Number of messages with a failed, uncertain or unattempted update. |
+| **Results** | `body.results` | object[] | Original and moved IDs, mark and move statuses, and available HTTP status codes. |
 
-The synthetic fixture uses 100 messages, five one-byte files per message, 25 messages per page and batches of 20. Retrieval needs 4 message requests, 5 metadata batches and 25 content batches. That is **34 simulated HTTP requests for 604 operations**, before any completion or Blob calls. This measures the call pattern, not live throughput. Graph can throttle subrequests individually.
+An action can return `OK` with `allSucceeded: false`. Check the result before retrying. A move can change the message ID.
 
-See [Graph batching](https://learn.microsoft.com/graph/json-batching), [throttling](https://learn.microsoft.com/graph/throttling), [attachment retrieval](https://learn.microsoft.com/graph/api/attachment-get) and [moving messages](https://learn.microsoft.com/graph/api/message-move).
+[Code view and raw outputs](docs/reference.md#complete-mailbox-processing) · [Recover a partial update](docs/troubleshooting.md#some-mailbox-updates-are-incomplete)
+
+## Compare Graph batches
+
+Five test emails each contained four 1,000-byte CSV files. With all five emails on one page, a batch size of 20 reduced the HTTP request count from 26 to 3. Each run still performed 26 Graph operations.
+
+![Retrieval at batch sizes 1, 10 and 20 took 4.8, 3.4 and 2.7 seconds respectively, using 26, 4 and 3 HTTP requests.](docs/images/graph-batching.png)
+
+These are individual Azure measurements for **Retrieve mailbox attachments**. Timings vary with file size, paging and throttling. They exclude storage and mailbox updates. [See how to interpret the counters](docs/reference.md#graph-request-counts).
+
+## Next steps
+
+- [Build and deploy the preview](docs/preview.md)
+- [Run the Mailbox to Blob example](examples/README.md)
+- [Inspect action inputs and outputs](docs/reference.md)
+- [Troubleshoot errors and repeat delivery](docs/troubleshooting.md)

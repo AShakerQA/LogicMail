@@ -20,7 +20,7 @@
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
   </PropertyGroup>
   <ItemGroup>
-    <None Include="../../README.md" Pack="true" PackagePath="README.md" />
+    <None Include="../../docs/package.md" Pack="true" PackagePath="README.md" />
     <None Include="../../LICENSE" Pack="true" PackagePath="/" />
     <PackageReference Include="ICU4N.Resources" Version="$(ICU4NResourcesVersion)" PrivateAssets="all" />
     <None Include="../../docs/images/logicmail.png" Pack="true" PackagePath="/" />
