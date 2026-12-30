@@ -103,7 +103,7 @@ The action accepts the following fields in `inputs.parameters`. Use native JSON 
 | `maxMessages` | 100 | 1–500 messages scanned before local filters |
 | `maxAttachments` | 100 | 1–500 matching files returned per run |
 | `maxTotalSizeMB` | omitted | Optional lower size limit, 1 MB up to the connection ceiling. 1 MB = 1,000,000 bytes |
-| `maxTotalBytes` | omitted | Exact decoded bytes, 1 up to the connection ceiling. Use only when `maxTotalSizeMB` is omitted |
+| `maxTotalBytes` | omitted | Byte limit, 1 up to the connection ceiling. Use only when `maxTotalSizeMB` is omitted |
 | `allowOutOfOrder` | false | Enable to skip an email that cannot fit and consider later eligible messages |
 | `batchSize` | 10 | 1–20 requests per retrieval batch |
 
@@ -120,21 +120,23 @@ For example, set `maxTotalSizeMB` to 25. Three emails arrive in order with 15, 1
 
 For ordered delivery, serialize workflow runs and destination writes. Call **Complete mailbox processing** only after all required files have been delivered. With `unreadOnly: true`, mark the delivered messages as read or move them out of the source folder. Unacknowledged messages remain eligible on the next recurrence. Repeated delivery is possible after failures. Use stable destination keys and one consumer per folder. The [test workflow](examples/README.md) keeps mailbox writes off until explicitly enabled.
 
-**A single message can block the queue.** Five matching 5 MB files fit exactly in an empty 25 MB run. A larger group stays unread and blocks later mail in ordered mode until you raise the limit or handle that email separately. The connector never acknowledges a subset of a message.
+**A single message can block the queue.** Five files with a combined Graph size of 25 MB fit exactly in an empty 25 MB run. A larger group stays unread and blocks later mail in ordered mode until you raise the limit or handle that email separately. The connector never acknowledges a subset of a message.
 
 ### Output and diagnostics
 
 The body contains `messagesScanned`, `totalBytes`, `messageIds` and `attachments`. Each file has `messageId`, `attachmentId`, `fileName`, `size` in decoded bytes and `contentBytes` in Base64. Treat mail and filenames as untrusted. Protect run history, use secure inputs and outputs, and avoid using filenames as destination paths.
 
 - `scanLimitReached` signals more mail beyond the scan window. `capacityReached` signals a known deferral. `hasMoreMessages` is true if either applies.
-- `deferredMessages` lists known deferrals with `messageId`, `attachmentCount`, `totalBytes` and `reason`. `attachmentsDeferred` counts their matching files. Ordered selection stops at the first deferral, so these counts exclude unexamined mail.
+- `deferredMessages` lists known deferrals with `messageId`, `attachmentCount`, `totalBytes` and `reason`. Here `totalBytes` is the sum of Graph's estimates for the files that remain undownloaded. `attachmentsDeferred` counts their matching files. Ordered selection stops at the first deferral, so these counts exclude unexamined mail.
 - `ByteLimit` and `AttachmentLimit` indicate that the message can fit in a fresh run. `MessageTooLarge` and `TooManyAttachments` require different limits or separate handling.
 
 Each run starts at the first page. There is no persistent cursor. Unmatched mail can fill the scan window. Monitor repeated runs with no progress and avoid looping solely on `hasMoreMessages`.
 
 ### Content limits
 
-LogicMail checks metadata before downloading. Small files share JSON batches with up to 2 MB of decoded content per batch. Larger files use individual Graph `/$value` downloads. The preview limits each Graph JSON response to 16 MiB and validates each download against its declared size. An incomplete or malformed download fails retrieval to prevent accidental acknowledgement. The returned Base64 payload is buffered in memory and takes roughly one third more space on the wire than the raw files, plus metadata.
+LogicMail reserves space using Graph's attachment sizes before downloading. These can include [attachment property overhead](https://learn.microsoft.com/en-us/office/client-developer/outlook/mapi/pidtagattachsize-canonical-property). A message near the limit may be deferred even if the raw files would fit. Allow a margin when setting a limit. The returned file `size` and top-level `totalBytes` count actual decoded bytes.
+
+Small files share JSON batches of up to 2 MB of reserved file content. Larger files use individual Graph `/$value` downloads. LogicMail checks Base64, enforces the raw HTTP `Content-Length` when present and rejects any file exceeding its reservation. Failed downloads return no completion IDs. Each Graph JSON response is limited to 16 MiB. The returned Base64 payload is buffered in memory and takes roughly one third more space than the raw files, plus metadata.
 
 ## Complete mailbox processing
 

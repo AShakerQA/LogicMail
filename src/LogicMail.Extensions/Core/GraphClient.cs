@@ -21,9 +21,9 @@ internal sealed class GraphClient(HttpClient http, TokenCredential credential) :
     public Task<JObject> GetAsync(string url, CancellationToken ct) =>
         SendAsync(ValidatePath(url), null, ReadJsonAsync, ct);
 
-    public Task<string> GetBase64Async(string url, int expectedBytes, CancellationToken ct)
+    public Task<string> GetBase64Async(string url, int maxBytes, CancellationToken ct)
     {
-        if (expectedBytes is < 0 or > RetrievalLimits.MaxPayloadMB * RetrievalLimits.BytesPerMB || !url.EndsWith("/$value", StringComparison.Ordinal)
+        if (maxBytes is < 0 or > RetrievalLimits.MaxPayloadMB * RetrievalLimits.BytesPerMB || !url.EndsWith("/$value", StringComparison.Ordinal)
             || url.Contains('?'))
             throw InvalidResponse();
 
@@ -31,16 +31,17 @@ internal sealed class GraphClient(HttpClient http, TokenCredential credential) :
 
         async Task<string> ReadRawAsync(HttpContent content, CancellationToken token)
         {
-            if (content.Headers.ContentLength is long length && length != expectedBytes)
+            long? declared = content.Headers.ContentLength;
+            if (declared > maxBytes)
                 throw InvalidResponse();
 
-            // Even if the response omits Content-Length, read only the approved size
-            // and one overflow probe. Never emit a partial or unexpectedly larger file.
+            // HTTP Content-Length describes the raw file exactly when present.
+            // Otherwise use the metadata reservation, plus a single overflow probe.
             using var stream = await content.ReadAsStreamAsync(token);
-            var buffer = new byte[expectedBytes + 1];
+            var buffer = new byte[(int)(declared ?? maxBytes) + 1];
             int count = await stream.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false,
                 cancellationToken: token);
-            if (count != expectedBytes) throw InvalidResponse();
+            if (count > maxBytes || (declared.HasValue && count != declared.Value)) throw InvalidResponse();
             token.ThrowIfCancellationRequested();
             return Convert.ToBase64String(buffer, 0, count);
         }

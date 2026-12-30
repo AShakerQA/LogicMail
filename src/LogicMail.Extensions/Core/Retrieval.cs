@@ -5,7 +5,7 @@ namespace LogicMail.Extensions.Core;
 
 internal static class Retrieval
 {
-    private sealed record File(string MessageId, string AttachmentId, string Name, string Url, int Size);
+    private sealed record File(string MessageId, string AttachmentId, string Name, string Url, int ReportedSize);
 
     // Keep small JSON batches comfortably below the response limit after Base64 expansion.
     private const int JsonBatchBytes = 2_000_000;
@@ -14,23 +14,25 @@ internal static class Retrieval
     {
         internal List<File> Files { get; } = [];
         internal JArray Deferred { get; } = new();
-        internal int Bytes { get; private set; }
+        private int reservedBytes;
         internal int DeferredCount { get; private set; }
 
         internal bool TryAdd(string messageId, List<File> candidates)
         {
             if (candidates.Count == 0) return true;
-            long bytes = candidates.Sum(f => (long)f.Size);
+            // Graph's attachment size can include property storage. Reserve the
+            // full estimate before downloading to keep each message together.
+            long bytes = candidates.Sum(f => (long)f.ReportedSize);
             // Distinguish a message which needs a higher limit from one that can fit next time.
             string? reason = candidates.Count > limits.MaxAttachments ? "TooManyAttachments"
                 : bytes > limits.MaxBytes ? "MessageTooLarge"
                 : candidates.Count > limits.MaxAttachments - Files.Count ? "AttachmentLimit"
-                : bytes > limits.MaxBytes - Bytes ? "ByteLimit"
+                : bytes > limits.MaxBytes - reservedBytes ? "ByteLimit"
                 : null;
             if (reason == null)
             {
                 Files.AddRange(candidates);
-                Bytes += (int)bytes;
+                reservedBytes += (int)bytes;
                 return true;
             }
 
@@ -68,7 +70,7 @@ internal static class Retrieval
         var (ids, scanned, more) = await ScanAsync(graph, messages, unread, excludeInline, senders,
             subject, limits.PageSize, limits.MaxMessages, ct);
         var selected = await DiscoverAsync(graph, user, ids, excludeInline, extensions, limits, allowOutOfOrder, ct);
-        var output = await DownloadAsync(graph, selected.Files, excludeInline, limits.BatchSize, ct);
+        var (output, totalBytes) = await DownloadAsync(graph, selected.Files, excludeInline, limits.BatchSize, ct);
 
         return new JObject
         {
@@ -80,7 +82,7 @@ internal static class Retrieval
             ["hasMoreMessages"] = more || selected.Deferred.Count > 0,
             ["deferredMessages"] = selected.Deferred,
             ["attachmentsDeferred"] = selected.DeferredCount,
-            ["totalBytes"] = selected.Bytes
+            ["totalBytes"] = totalBytes
         };
     }
 
@@ -179,9 +181,8 @@ internal static class Retrieval
 
                         var id = Id(item);
                         if (!attachmentIds.Add(id)) throw InvalidResponse();
-                        if (item["size"]?.Type != JTokenType.Integer ||
-                            !int.TryParse(item["size"]!.ToString(), out int size) || size < 0) throw InvalidResponse();
-                        candidates.Add(new File(group[i], id, name, paths[i] + "/" + Uri.EscapeDataString(id), size));
+                        candidates.Add(new File(group[i], id, name, paths[i] + "/" + Uri.EscapeDataString(id),
+                            ReportedSize(item["size"])));
                     }
 
                     var next = Next(body, paths[i]);
@@ -198,29 +199,46 @@ internal static class Retrieval
         return selection;
     }
 
-    private static async Task<JArray> DownloadAsync(
+    private static async Task<(JArray Attachments, int TotalBytes)> DownloadAsync(
         IGraph graph, List<File> files, bool excludeInline, int batchSize, CancellationToken ct)
     {
         var output = new JArray();
+        int totalBytes = 0;
+        void Add(File file, string content)
+        {
+            // Count decoded bytes without allocating a second copy of the file.
+            // No download can consume more than its share of the run budget.
+            if (!Base64.IsValid(content, out int length) || length > file.ReportedSize ||
+                content.Length != 4 * ((length + 2) / 3))
+                throw InvalidResponse();
+
+            totalBytes += length;
+            output.Add(new JObject
+            {
+                ["messageId"] = file.MessageId, ["attachmentId"] = file.AttachmentId,
+                ["fileName"] = file.Name, ["contentBytes"] = content, ["size"] = length
+            });
+        }
+
         int offset = 0;
         while (offset < files.Count)
         {
             var first = files[offset];
-            if (first.Size > JsonBatchBytes)
+            if (first.ReportedSize > JsonBatchBytes)
             {
                 // Do not buffer a large attachment inside a Graph JSON batch.
                 if (graph is not IRawGraph raw) throw InvalidResponse();
-                var content = await raw.GetBase64Async(first.Url + "/$value", first.Size, ct);
-                output.Add(Attachment(first, content));
+                var content = await raw.GetBase64Async(first.Url + "/$value", first.ReportedSize, ct);
+                Add(first, content);
                 offset++;
                 continue;
             }
 
             int start = offset, bytes = 0;
             while (offset < files.Count && offset - start < batchSize &&
-                files[offset].Size <= JsonBatchBytes - bytes)
+                files[offset].ReportedSize <= JsonBatchBytes - bytes)
             {
-                bytes += files[offset++].Size;
+                bytes += files[offset++].ReportedSize;
             }
 
             var group = files.GetRange(start, offset - start);
@@ -231,25 +249,16 @@ internal static class Retrieval
                 var body = bodies[i];
                 if (Id(body) != file.AttachmentId || Required(body, "name") != file.Name ||
                     Required(body, "@odata.type") != "#microsoft.graph.fileAttachment" ||
+                    (body["size"] is { } size && ReportedSize(size) != file.ReportedSize) ||
                     (excludeInline && IsInline(body)) || body["contentBytes"]?.Type != JTokenType.String)
                     throw InvalidResponse();
 
-                var content = (string?)body["contentBytes"] ?? throw InvalidResponse();
-                if (content.Length != 4 * ((file.Size + 2) / 3) ||
-                    !Base64.IsValid(content, out int length) || length != file.Size)
-                    throw InvalidResponse();
-                output.Add(Attachment(file, content));
+                Add(file, (string?)body["contentBytes"] ?? throw InvalidResponse());
             }
         }
 
-        return output;
+        return (output, totalBytes);
     }
-
-    private static JObject Attachment(File file, string content) => new()
-    {
-        ["messageId"] = file.MessageId, ["attachmentId"] = file.AttachmentId,
-        ["fileName"] = file.Name, ["contentBytes"] = content, ["size"] = file.Size
-    };
 
     private static async Task<JObject[]> ReadBatch(IGraph graph, IEnumerable<string> urls, CancellationToken ct)
     {
@@ -277,6 +286,10 @@ internal static class Retrieval
 
     private static MailException InvalidResponse() => new("InvalidGraphResponse", 502);
     private static JArray Page(JObject body) => body["value"] as JArray ?? throw InvalidResponse();
+
+    private static int ReportedSize(JToken? value) =>
+        value?.Type == JTokenType.Integer && int.TryParse(value.ToString(), out int size) && size >= 0
+            ? size : throw InvalidResponse();
 
     private static bool IsInline(JObject item) => item["isInline"]?.Type == JTokenType.Boolean
         ? (bool)item["isInline"]! : throw InvalidResponse();

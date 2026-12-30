@@ -14,7 +14,7 @@ internal interface IGraph
 
 internal interface IRawGraph
 {
-    Task<string> GetBase64Async(string url, int expectedBytes, CancellationToken ct);
+    Task<string> GetBase64Async(string url, int maxBytes, CancellationToken ct);
 }
 
 internal sealed class MailException(string code, int status = 400) : Exception(code)

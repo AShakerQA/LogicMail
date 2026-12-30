@@ -34,8 +34,9 @@ public sealed class LargeFileTests
     }
 
     [Theory]
-    [InlineData(3, 4, 0)]       // Incorrect declared Content-Length.
-    [InlineData(4, -1, 4)]      // Truncated stream, unknown length.
+    [InlineData(3, 4, 3)]       // Truncated even though the header fits the reservation.
+    [InlineData(6, 6, 0)]       // Declared length above the reservation.
+    [InlineData(9, 3, 4)]       // One overflow probe beyond the smaller header.
     [InlineData(50, -1, 6)]     // Missing Content-Length, one overflow probe only.
     [InlineData(50, 5, 6)]      // More data than Content-Length.
     [InlineData(4, 5, 4)]       // Less data than Content-Length.
@@ -56,14 +57,19 @@ public sealed class LargeFileTests
         Assert.Equal(1, client.HttpAttempts);
     }
 
-    [Fact]
-    public async Task AcceptsExactFileAcrossMultipleChunksWithNoLengthHeader()
+    [Theory]
+    [InlineData(5, false)]
+    [InlineData(173, false)]
+    [InlineData(173, true)]
+    public async Task ReturnsActualBytesAcrossMultipleChunksWithinReservation(int reservation, bool sendLength)
     {
         using var stream = new Chunked([1, 2, 3, 4, 5]);
+        var content = new StreamContent(stream);
+        if (sendLength) content.Headers.ContentLength = 5;
         using var http = new HttpClient(new Handler(() =>
-            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) }));
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = content }));
         var client = new GraphClient(http, new Credential());
-        Assert.Equal("AQIDBAU=", await client.GetBase64Async(Path, 5, default));
+        Assert.Equal("AQIDBAU=", await client.GetBase64Async(Path, reservation, default));
         Assert.Equal(5, stream.BytesRead);
     }
 

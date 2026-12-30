@@ -133,8 +133,29 @@ public sealed class RetrievalTests
     }
 
     [Theory]
+    [InlineData(168, 168, "MTIzNDU2Nzg5", 9)]
+    [InlineData(168, 168, "", 0)]
+    [InlineData(2, 2, "QQ==", 1)]
+    public async Task UsesDecodedSizeWhenMetadataIncludesOverhead(int reported, int limit, string content, int actual)
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Page(Message("m1")));
+        graph.Read = url => url.Contains('?') ? Ok(Page(FileItem("a", size: reported))) :
+            Ok(FileItem("a", size: reported, content: content));
+        var body = await Run(graph, new JObject { ["maxTotalBytes"] = limit });
+        var file = Assert.Single(body["attachments"]!);
+        Assert.Equal(actual, file["size"]);
+        Assert.Equal(content, (string?)file["contentBytes"]);
+        Assert.Equal(actual, body["totalBytes"]);
+        Assert.Equal("m1", (string?)Assert.Single(body["messageIds"]!));
+        Assert.Empty(body["deferredMessages"]!);
+    }
+
+    [Theory]
     [InlineData(2, 8, "QQ==", 200, "InvalidGraphResponse")]
     [InlineData(1, 1, "QUE=", 200, "InvalidGraphResponse")]
+    [InlineData(1, 8, "QUE=", 200, "InvalidGraphResponse")]
+    [InlineData(1, 8, "QQ==    ", 200, "InvalidGraphResponse")]
     [InlineData(1, 8, "bad", 200, "InvalidGraphResponse")]
     [InlineData(1, 8, null, 200, "InvalidGraphResponse")]
     [InlineData(1, 8, null, 404, "GraphReadFailed")]

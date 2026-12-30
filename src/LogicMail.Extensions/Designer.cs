@@ -132,13 +132,13 @@ public sealed partial class LogicMailServiceOperationsProvider
         ["maxTotalSizeMB"] = new()
         {
             Type = SwaggerSchemaType.Integer, Title = "Maximum file content per run (MB)",
-            Description = "Optional decimal MB up to the connection ceiling. Omit to use the ceiling.",
+            Description = "Optional decimal MB up to the connection ceiling. Graph size estimates can include overhead.",
             Minimum = 1, Maximum = RetrievalLimits.MaxPayloadMB
         },
         ["maxTotalBytes"] = new()
         {
             Type = SwaggerSchemaType.Integer, Title = "Maximum file content per run (bytes)",
-            Description = "Optional exact byte count. Use only when Maximum file content per run (MB) is omitted.",
+            Description = "Optional byte limit applied to Graph size estimates. Omit the MB limit when using this field.",
             Minimum = 1, Maximum = RetrievalLimits.MaxPayloadMB * RetrievalLimits.BytesPerMB
         },
         ["allowOutOfOrder"] = new()
@@ -166,7 +166,7 @@ public sealed partial class LogicMailServiceOperationsProvider
         ["deferredMessages"] = ListOf("Deferred messages", ObjectSchema(new()
         {
             ["messageId"] = Text("Deferred message ID"), ["attachmentCount"] = Number("Matching files"),
-            ["totalBytes"] = Number("Matching bytes"), ["reason"] = Text("Deferral reason")
+            ["totalBytes"] = Number("Estimated bytes for deferred files"), ["reason"] = Text("Deferral reason")
         }))
     });
 

@@ -280,6 +280,46 @@ public sealed class ProviderTests
         Assert.Equal(5, sequence);
     }
 
+    [Theory]
+    [InlineData(1, 2)]
+    [InlineData(2_000_169, 4)]
+    public async Task ReservesGraphEstimatesButCountsOnlyDeliveredBytesAcrossBothDownloadPaths(int limit, int calls)
+    {
+        var replies = new Queue<HttpResponseMessage>([
+            Json("""{"value":[{"id":"msg"}]}"""),
+            Json("""
+                {"responses":[{"id":"0","status":200,"body":{"value":[
+                {"@odata.type":"#microsoft.graph.fileAttachment","id":"a","name":"one.txt","isInline":false,"size":168},
+                {"@odata.type":"#microsoft.graph.fileAttachment","id":"b","name":"two.csv","isInline":false,"size":2000001}
+                ]}}]}
+                """),
+            Json("""{"responses":[{"id":"0","status":200,"body":{"@odata.type":"#microsoft.graph.fileAttachment","id":"a","name":"one.txt","isInline":false,"size":168,"contentBytes":"MTIzNDU2Nzg5"}}]}"""),
+            new(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[2_000_000]) }
+        ]);
+        using var http = new HttpClient(new Handler(_ => replies.Dequeue()));
+        var provider = new LogicMailServiceOperationsProvider(_ => new GraphClient(http, new Credential()));
+        using var response = await provider.InvokeOperation("retrieveMailboxAttachments", Connection(),
+            new Request { Parameters = new() { ["maxTotalBytes"] = limit } });
+        Assert.Equal(HttpStatusCode.OK, response.HttpStatus);
+        var body = response.Body;
+        Assert.Equal(calls, (int)body["graphHttpAttempts"]!);
+        if (limit == 1)
+        {
+            Assert.Empty(body["attachments"]!);
+            Assert.Empty(body["messageIds"]!);
+            Assert.Equal(0, (int)body["totalBytes"]!);
+            var deferred = Assert.Single(body["deferredMessages"]!);
+            Assert.Equal(2_000_169, (int)deferred["totalBytes"]!);
+            Assert.Equal("MessageTooLarge", (string?)deferred["reason"]);
+            return;
+        }
+        Assert.Equal("msg", (string?)Assert.Single(body["messageIds"]!));
+        Assert.Equal(2_000_009, (int)body["totalBytes"]!);
+        Assert.Equal(9, (int)body["attachments"]![0]!["size"]!);
+        Assert.Equal(2_000_000, (int)body["attachments"]![1]!["size"]!);
+        Assert.Empty(body["deferredMessages"]!);
+    }
+
     [Fact]
     public async Task ContentBatchesRespectBytesEvenBelowTheRequestCountLimit()
     {
