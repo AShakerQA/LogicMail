@@ -1,0 +1,37 @@
+name: Preview
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      NUGET_PACKAGES: D:\nuget
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          global-json-file: global.json
+      - run: python tests/test_sample.py
+      - run: dotnet test LogicMail.sln -c Release
+      - run: dotnet build examples/LogicApp -c Release
+      - run: dotnet pack src/LogicMail.Extensions -c Release -o artifacts/feed
+      - run: python scripts/check_preview.py
+      - run: dotnet list src/LogicMail.Extensions package --vulnerable --include-transitive
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: LogicMail-preview
+          path: |
+            artifacts/feed/*.nupkg
+            artifacts/feed/LogicMail.Extensions.dll
+          if-no-files-found: error
+          retention-days: 7

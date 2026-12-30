@@ -1,0 +1,22 @@
+{
+  "serviceProviderConnections": {
+    "logicMail": {
+      "displayName": "Test mailbox",
+      "parameterSetName": "connectionString",
+      "parameterValues": {
+        "mailbox": "@appsetting('LogicMail_Mailbox')",
+        "maxPayloadMB": 50
+      },
+      "serviceProvider": { "id": "/serviceProviders/logicMail" }
+    },
+    "AzureBlob": {
+      "displayName": "Test attachments",
+      "parameterSetName": "connectionString",
+      "parameterValues": {
+        "connectionString": "@appsetting('LogicMail_BlobConnection')"
+      },
+      "serviceProvider": { "id": "/serviceProviders/AzureBlob" }
+    }
+  },
+  "managedApiConnections": {}
+}
