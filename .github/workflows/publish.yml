@@ -1,0 +1,98 @@
+name: NuGet preview
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/publish.yml
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Request approval to publish LogicMail.Extensions 0.1.0-preview.1
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_COMMIT: 085f2021a9d8ae865221149f060c7552e2c56bf7
+  PACKAGE: LogicMail.Extensions.0.1.0-preview.1.nupkg
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      digest: ${{ steps.hash.outputs.digest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.RELEASE_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          global-json-file: global.json
+      - name: Verify source, run tests and build the sample
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          python3 tests/test_sample.py
+          dotnet test LogicMail.sln -c Release
+          dotnet build examples/LogicApp -c Release
+      - name: Check direct and transitive dependencies
+        run: |
+          dotnet restore src/LogicMail.Extensions --force -p:NuGetAudit=true \
+            -p:NuGetAuditMode=all -p:NuGetAuditLevel=low \
+            '-warnaserror:NU1900,NU1901,NU1902,NU1903,NU1904,NU1905'
+      - name: Pack once and verify a clean consumer and startup registration
+        run: |
+          dotnet pack src/LogicMail.Extensions -c Release --no-restore \
+            -p:ContinuousIntegrationBuild=true -o artifacts/feed
+          python3 scripts/check_preview.py
+      - name: Record the verified package
+        id: hash
+        run: |
+          file="artifacts/feed/$PACKAGE"
+          unzip -p "$file" '*.nuspec' | grep -F "commit=\"$RELEASE_COMMIT\""
+          digest="$(sha256sum "$file" | cut -d ' ' -f 1)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          printf '### %s\n\nSource %s\n\nSHA-256 %s\n' "$PACKAGE" "$RELEASE_COMMIT" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        id: upload
+        with:
+          name: preview-package
+          path: artifacts/feed/${{ env.PACKAGE }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish && github.repository == 'AShakerQA/LogicMail'
+    environment: nuget
+    concurrency: logicmail-nuget
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact }}
+          merge-multiple: true
+      - name: Verify the tested package before login
+        env:
+          DIGEST: ${{ needs.verify.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$DIGEST" "$PACKAGE" | sha256sum --check --strict
+      - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+        id: login
+        with:
+          user: AShakerQA
+      - name: Push only the verified preview
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push "$PACKAGE" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --no-symbols
