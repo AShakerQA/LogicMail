@@ -26,9 +26,10 @@ but it does not provide a managed identity or emulate Graph.
    **writes blobs** even when completion is disabled. Avoid real mail and
    production credentials.
 2. Give the app's system-assigned managed identity read access to just the test
-   mailbox. For a user-assigned identity, attach it to the app and add its
-   client ID as `managedIdentityClientId` alongside `mailbox` in
-   [connections.json](LogicApp/connections.json).
+   mailbox. For a user-assigned identity, attach it to the app and choose
+   its name in the **Managed identity** dropdown. For a file-based deployment,
+   set `managedIdentityResourceId` to its full ARM resource ID alongside
+   `mailbox` in [connections.json](LogicApp/connections.json).
 3. Set `LogicMail_Mailbox` to the test UPN, `LogicMail_BlobConnection` to a
    protected connection string for the test account and
    `LogicMail_EnableCompletion` to `false`. Use a Key Vault reference for

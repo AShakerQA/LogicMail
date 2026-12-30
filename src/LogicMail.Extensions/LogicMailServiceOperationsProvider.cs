@@ -22,17 +22,16 @@ public sealed partial class LogicMailServiceOperationsProvider : IServiceOperati
         UseCookies = false,
         PooledConnectionLifetime = TimeSpan.FromMinutes(5)
     });
-    private readonly Func<Guid?, GraphClient> createGraph;
+    private readonly Func<MailIdentity, GraphClient> createGraph;
 
     public LogicMailServiceOperationsProvider()
     {
-        var identities = new ConcurrentDictionary<Guid, ManagedIdentityCredential>();
-        createGraph = clientId => new GraphClient(Http, identities.GetOrAdd(clientId ?? Guid.Empty, id =>
-            new ManagedIdentityCredential(id == Guid.Empty
-                ? ManagedIdentityId.SystemAssigned : ManagedIdentityId.FromUserAssignedClientId(id.ToString()))));
+        var identities = new ConcurrentDictionary<MailIdentity, ManagedIdentityCredential>();
+        createGraph = identity => new GraphClient(Http, identities.GetOrAdd(identity,
+            static key => new ManagedIdentityCredential(key.ToCredentialId())));
     }
 
-    internal LogicMailServiceOperationsProvider(Func<Guid?, GraphClient> factory) => createGraph = factory;
+    internal LogicMailServiceOperationsProvider(Func<MailIdentity, GraphClient> factory) => createGraph = factory;
 
     public string GetBindingConnectionInformation(string operationId, InsensitiveDictionary<JToken> connectionParameters)
         => throw new NotSupportedException("LogicMail is an action-only connector.");
@@ -46,7 +45,7 @@ public sealed partial class LogicMailServiceOperationsProvider : IServiceOperati
             if (!retrieve && !string.Equals(operationId, Complete, StringComparison.OrdinalIgnoreCase))
                 return Failure("OperationNotSupported", 400);
 
-            var (mailbox, clientId) = ReadConnection(connectionParameters);
+            var (mailbox, identity) = ReadConnection(connectionParameters);
             connectionParameters.TryGetValue("maxPayloadMB", out var cap);
             int connectionMB = RetrievalLimits.ConnectionCap(cap);
             if (serviceOperationRequest?.Parameters is not { } parameters)
@@ -64,7 +63,7 @@ public sealed partial class LogicMailServiceOperationsProvider : IServiceOperati
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(serviceOperationRequest.CancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(90));
-            var graph = createGraph(clientId);
+            var graph = createGraph(identity);
             var result = retrieve
                 ? await Retrieval.RunAsync(graph, mailbox, inputs, timeout.Token, connectionMB)
                 : await Completion.RunAsync(graph, mailbox, inputs, timeout.Token);
@@ -81,7 +80,7 @@ public sealed partial class LogicMailServiceOperationsProvider : IServiceOperati
         }
     }
 
-    private static (string Mailbox, Guid? ClientId) ReadConnection(InsensitiveDictionary<JToken>? connection)
+    private static (string Mailbox, MailIdentity Identity) ReadConnection(InsensitiveDictionary<JToken>? connection)
     {
         if (connection == null || !connection.TryGetValue("mailbox", out var value) ||
             value?.Type != JTokenType.String || (string?)value is not { Length: > 0 and <= 320 } mailbox ||
@@ -90,19 +89,15 @@ public sealed partial class LogicMailServiceOperationsProvider : IServiceOperati
               mailbox.Split('@') is [{ Length: > 0 }, { Length: > 0 }]))
             throw new MailException("InvalidConnection");
 
-        if (!connection.TryGetValue("managedIdentityClientId", out var clientId))
-            return (mailbox, null);
-        if (clientId?.Type != JTokenType.String || !Guid.TryParseExact((string?)clientId, "D", out var guid)
-            || guid == Guid.Empty)
-            throw new MailException("InvalidConnection");
-        return (mailbox, guid);
+        return (mailbox, MailIdentity.Parse(connection));
     }
 
     private static ServiceOperationResponse Failure(string code, int status)
     {
         var message = code switch
         {
-            "InvalidConnection" => "Check the mailbox UPN or object ID and optional identity client ID and payload limit (1–50 MB).",
+            "InvalidConnection" => "Check the mailbox UPN or object ID, optional identity client ID and payload limit (1–50 MB).",
+            "InvalidManagedIdentity" => "Select an attached managed identity. Use only one of managedIdentityResourceId or managedIdentityClientId.",
             "InvalidInput" => "Check parameter names, types and limits for this action.",
             "IdentityUnavailable" => "Check the managed identity assignment and Graph access.",
             "LimitExceeded" or "ResponseTooLarge" => "Reduce the scan size or process a smaller set of files.",

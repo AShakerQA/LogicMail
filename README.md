@@ -41,9 +41,21 @@ For the quickest trial, build the [sample project](examples/LogicApp/LogicApp.cs
 
 ## Connect a test mailbox
 
-Choose **Built-in → LogicMail** in the Standard designer. Supply a mailbox UPN or object ID. Omit `managedIdentityClientId` for the system-assigned identity. For a user-assigned identity attached to the host, supply its **client ID** as a GUID. The connector only uses managed identity and does not fall back to developer credentials.
+Choose **Built-in → LogicMail → Retrieve mailbox attachments** and create a connection. Choose a name, then configure the three fields below. Both actions can reuse the same connection. Authentication belongs to the connection. The Graph audience is fixed.
 
-Merge this entry under `serviceProviderConnections` in `connections.json`. The connection parameter set name follows the Workflows SDK convention.
+| Field | What to enter |
+|---|---|
+| Mailbox | The test mailbox's UPN or directory object ID |
+| Managed identity | Select the system-assigned identity or the name of a user-assigned identity attached to the Standard app |
+| Maximum payload (MB) | Optional ceiling for decoded files per run, from 1 to 50 decimal MB |
+
+The [designer's identity picker](https://github.com/Azure/LogicAppsUX/blob/main/libs/designer/src/lib/ui/panel/connectionsPanel/createConnection/formInputs/universalConnectionParameter.tsx#L96-L103) uses [the app's attached identities](https://github.com/Azure/LogicAppsUX/blob/main/libs/logic-apps-shared/src/utils/src/lib/helpers/connections.ts#L240-L260). Check the selected identity before saving, especially when the app has multiple identities. If none appear, check the assignments on the Logic App and reopen the designer. LogicMail makes no subscription listing requests.
+
+**Updating the previous binary preview.** The startup registration and assembly version are unchanged. In a compatible dev app, keep a backup of the previous deployment, deploy the updated DLL through your existing deployment process, then reopen the designer after the host loads. Create a fresh connection if the earlier one saved a single `AdditionalParameters` field. Check the saved identity before running a read-only test. The portal version and the app's identity permissions still need live verification.
+
+### Configuring a connection through deployment
+
+For system-assigned authentication, merge this entry under `serviceProviderConnections` in `connections.json`. Preserve existing connections.
 
 ```json
 {
@@ -59,7 +71,19 @@ Merge this entry under `serviceProviderConnections` in `connections.json`. The c
 }
 ```
 
-The optional connection setting `maxPayloadMB` sets the maximum decoded attachment content per run. It accepts 1–50 decimal MB and defaults to 50. This is a LogicMail preview guardrail. Choose a lower ceiling for hosts with less memory or tighter downstream limits.
+For a user-assigned identity, add `managedIdentityResourceId` to `parameterValues` with its full resource ID. For example, a Terraform template can supply the identity resource's `.id` output. The designer saves this value when a user-assigned identity is selected.
+
+```json
+{
+  "mailbox": "@appsetting('LogicMail_Mailbox')",
+  "managedIdentityResourceId": "/subscriptions/12345678-1111-2222-3333-123456789abc/resourceGroups/example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/mail-reader",
+  "maxPayloadMB": 50
+}
+```
+
+The earlier `managedIdentityClientId` GUID setting remains valid for existing deployments. Supply only one identity field. For system-assigned authentication omit both fields entirely. An invalid or conflicting selection fails before any Graph call. The connector never falls back to another credential.
+
+The default 50 MB ceiling is a LogicMail preview guardrail. Choose a lower ceiling for hosts with less memory or tighter downstream limits.
 
 Use a dedicated test mailbox with **Mail.Read** access. Enable **Mail.ReadWrite** only to test completion. Scope access using [Exchange Online application RBAC](https://learn.microsoft.com/graph/auth-limit-mailbox-access). Review existing organisation-wide grants since permissions are additive. The mailbox field and sender filter are configuration, not access controls.
 

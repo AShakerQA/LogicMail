@@ -2,6 +2,7 @@ using LogicMail.Extensions.Core;
 using Microsoft.Azure.Workflows.ServiceProviders.Abstractions;
 using Microsoft.WindowsAzure.ResourceStack.Common.Collections;
 using Microsoft.WindowsAzure.ResourceStack.Common.Swagger.Entities;
+using Newtonsoft.Json;
 
 namespace LogicMail.Extensions;
 
@@ -25,30 +26,38 @@ public sealed partial class LogicMailServiceOperationsProvider
         {
             DisplayName = "LogicMail",
             Description = "Read mailbox attachments and complete delivery using Microsoft Graph and managed identity.",
-            Capabilities = [ApiCapability.Actions], BrandColor = Purple, IconUri = Icon,
-            ConnectionParameters = new ConnectionParameters
+            Capabilities = [ApiCapability.Actions, ApiCapability.SupportsUserAssignedIdentity],
+            BrandColor = Purple, IconUri = Icon,
+            // The designer renders every key here as a field, including any extra wrapper.
+            ConnectionParameters = new InsensitiveDictionary<ConnectionStringParameters>
             {
-                AdditionalParameters = new InsensitiveDictionary<ConnectionStringParameters>
-                {
-                    ["mailbox"] = ConnectionField("Mailbox", "Mailbox UPN or directory object ID.", true),
-                    ["managedIdentityClientId"] = ConnectionField("Managed identity client ID",
-                        "Optional user-assigned client ID. Omit to use the system-assigned identity.", false),
-                    ["maxPayloadMB"] = ConnectionField("Maximum payload (MB)",
-                        "Optional decoded file ceiling per run, 1–50 decimal MB. Defaults to 50.", false,
-                        ConnectionStringType.IntegerType)
-                }
+                ["mailbox"] = ConnectionField("Mailbox", "Mailbox UPN or directory object ID.",
+                    new Constraints { Required = "true" }),
+                [MailIdentity.ResourceIdKey] = ConnectionField("Managed identity",
+                    "Choose an identity assigned to this Logic App.",
+                    new IdentityPickerConstraints { Required = "false" }),
+                ["maxPayloadMB"] = ConnectionField("Maximum payload (MB)",
+                    "Optional decoded file ceiling per run, 1–50 decimal MB. Defaults to 50.",
+                    new Constraints { Required = "false", Default = "50" }, ConnectionStringType.IntegerType)
             }
         }
     };
 
-    private static ConnectionStringParameters ConnectionField(string name, string hint, bool required,
+    // Workflows 1.194.31 has no Editor member. Logic Apps reads this hint from
+    // uiDefinition.constraints and supplies the current app's identity list.
+    private sealed class IdentityPickerConstraints : Constraints
+    {
+        [JsonProperty("editor")]
+        public string Editor => "identitypicker";
+    }
+
+    private static ConnectionStringParameters ConnectionField(string name, string hint, Constraints constraints,
         ConnectionStringType type = ConnectionStringType.StringType) => new()
     {
         Type = type,
         UIDefinition = new UIDefinition
         {
-            DisplayName = name, Description = hint, Tooltip = hint,
-            Constraints = new Constraints { Required = required ? "true" : "false" }
+            DisplayName = name, Description = hint, Tooltip = hint, Constraints = constraints
         }
     };
 

@@ -35,11 +35,7 @@ public sealed class ProviderTests
         var api = provider.GetService();
         Assert.Equal("LogicMail", api.Properties.DisplayName);
         Assert.Equal("data", api.Properties.IconUri.Scheme);
-        var connection = Assert.IsType<ConnectionParameters>(api.Properties.ConnectionParameters);
-        Assert.Equal("true", connection.AdditionalParameters["mailbox"].UIDefinition.Constraints.Required);
-        Assert.Equal("false", connection.AdditionalParameters["managedIdentityClientId"].UIDefinition.Constraints.Required);
-        Assert.Equal(ConnectionStringType.IntegerType, connection.AdditionalParameters["maxPayloadMB"].Type);
-        Assert.Equal("false", connection.AdditionalParameters["maxPayloadMB"].UIDefinition.Constraints.Required);
+        Assert.Contains(ApiCapability.SupportsUserAssignedIdentity, api.Properties.Capabilities);
         Assert.Equal(2, provider.GetOperations(false).Count());
         var read = registry.GetServiceOperationUsingOperationId(api.Id, "retrieveMailboxAttachments", true).Properties.Manifest;
         var write = registry.GetServiceOperationUsingOperationId(api.Id, "completeMailboxProcessing", true).Properties.Manifest;
@@ -87,6 +83,91 @@ public sealed class ProviderTests
         Assert.Equal("OperationNotSupported", (string?)other.Body["error"]!["code"]);
     }
 
+    private const string IdentityPath = "/subscriptions/12345678-1111-2222-3333-123456789abc/resourceGroups/dev/providers/" +
+        "Microsoft.ManagedIdentity/userAssignedIdentities/mail-reader";
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetrieveAndCompleteUseTheSamePickerSelection(bool userAssigned)
+    {
+        var connection = Connection();
+        if (userAssigned) connection["managedIdentityResourceId"] = IdentityPath;
+        using var http = new HttpClient(new Handler(_ => Json("""{"value":[]}""")));
+        var selections = new List<MailIdentity>();
+        var provider = new LogicMailServiceOperationsProvider(id =>
+        {
+            selections.Add(id);
+            return new GraphClient(http, new Credential());
+        });
+        using var read = await provider.InvokeOperation("retrieveMailboxAttachments", connection, new Request());
+        using var write = await provider.InvokeOperation("completeMailboxProcessing", connection, new Request
+        {
+            Parameters = new() { ["markAsRead"] = true, ["messageIds"] = new JArray() }
+        });
+        Assert.Equal(HttpStatusCode.OK, read.HttpStatus);
+        Assert.Equal(HttpStatusCode.OK, write.HttpStatus);
+        Assert.Equal(2, selections.Count);
+        Assert.Equal(selections[0], selections[1]);
+        Assert.All(selections, id =>
+        {
+            Assert.Null(id.ClientId);
+            Assert.Equal(userAssigned ? IdentityPath : null, id.ResourceId?.ToString());
+            if (userAssigned) Assert.Contains(IdentityPath, id.ToCredentialId().ToString());
+            else Assert.Equal(Azure.Identity.ManagedIdentityId.SystemAssigned.ToString(), id.ToCredentialId().ToString());
+        });
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("null")]
+    [InlineData("12345678-1111-2222-3333-123456789abc")]
+    [InlineData("/subscriptions/not-a-guid/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id")]
+    [InlineData("/subscriptions/12345678-1111-2222-3333-123456789abc/resourceGroups/dev/providers/Microsoft.Web/sites/app")]
+    [InlineData(IdentityPath + "/child")]
+    [InlineData(IdentityPath + "?option=invalid")]
+    [InlineData(IdentityPath + "#fragment")]
+    [InlineData(IdentityPath + "%2Fextra")]
+    [InlineData(IdentityPath + " ")]
+    public async Task InvalidPickerSelectionCannotFallBackToSystemAssigned(string? resourceId)
+    {
+        var provider = new LogicMailServiceOperationsProvider(_ => throw new InvalidOperationException());
+        var connection = Connection();
+        connection["managedIdentityResourceId"] = resourceId == null ? JValue.CreateNull() : new JValue(resourceId);
+        using var response = await provider.InvokeOperation("retrieveMailboxAttachments", connection, new Request());
+        Assert.Equal(HttpStatusCode.BadRequest, response.HttpStatus);
+        Assert.Equal("InvalidManagedIdentity", (string?)response.Body["error"]!["code"]);
+        Assert.DoesNotContain("12345678-", response.Body.ToString());
+    }
+
+    [Fact]
+    public async Task ConflictingOrNonStringSelectionsFailBeforeOpeningGraph()
+    {
+        var provider = new LogicMailServiceOperationsProvider(_ => throw new InvalidOperationException());
+        var connection = Connection();
+        connection["managedIdentityResourceId"] = new JObject { ["id"] = IdentityPath };
+        using var wrongType = await provider.InvokeOperation("retrieveMailboxAttachments", connection, new Request());
+        Assert.Equal("InvalidManagedIdentity", (string?)wrongType.Body["error"]!["code"]);
+        connection["managedIdentityResourceId"] = IdentityPath;
+        connection["managedIdentityClientId"] = Guid.NewGuid().ToString();
+        using var conflict = await provider.InvokeOperation("completeMailboxProcessing", connection, new Request());
+        Assert.Equal("InvalidManagedIdentity", (string?)conflict.Body["error"]!["code"]);
+    }
+
+    [Fact]
+    public void CredentialCacheSeparatesSystemAndUserIdentitiesEvenWhenTheNamesMatch()
+    {
+        var first = MailIdentity.Parse(new() { ["managedIdentityResourceId"] = IdentityPath });
+        var second = MailIdentity.Parse(new() { ["managedIdentityResourceId"] = IdentityPath.Replace("/dev/", "/test/") });
+        var legacy = MailIdentity.Parse(new() { ["managedIdentityClientId"] = Guid.NewGuid().ToString() });
+        var system = MailIdentity.Parse(new());
+        var keys = new HashSet<MailIdentity> { first, second, legacy, system };
+        Assert.Equal(4, keys.Count);
+        Assert.Contains(MailIdentity.Parse(new() { ["managedIdentityResourceId"] = IdentityPath.ToLowerInvariant() }), keys);
+    }
+
     [Fact]
     public async Task ProviderThroughMockHttpReadsContentThenCompletesOnce()
     {
@@ -103,7 +184,9 @@ public sealed class ProviderTests
         using var http = new HttpClient(new Handler(_ => Json(replies.Dequeue())));
         var provider = new LogicMailServiceOperationsProvider(id =>
         {
-            Assert.Equal(clientId, id);
+            Assert.Equal(clientId, id.ClientId);
+            Assert.Contains(clientId.ToString(), id.ToCredentialId().ToString());
+            Assert.Null(id.ResourceId);
             return new GraphClient(http, new Credential());
         });
 
