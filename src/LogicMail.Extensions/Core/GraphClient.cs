@@ -19,7 +19,7 @@ internal sealed class GraphClient(HttpClient http, TokenCredential credential) :
     public int OperationAttempts { get; private set; }
 
     public Task<JObject> GetAsync(string url, CancellationToken ct) =>
-        SendAsync(ValidatePath(url), null, ReadJsonAsync, ct);
+        SendAsync(ValidatePath(url, allowPageLink: true), null, ReadJsonAsync, ct);
 
     public Task<string> GetBase64Async(string url, int maxBytes, CancellationToken ct)
     {
@@ -47,10 +47,15 @@ internal sealed class GraphClient(HttpClient http, TokenCredential credential) :
         }
     }
 
-    private static string ValidatePath(string url) =>
-        url.StartsWith("/users/", StringComparison.Ordinal) && !url.Contains('#') &&
-        !url.Contains('\\') && !url.Any(char.IsControl)
+    private static string ValidatePath(string url, bool allowPageLink = false)
+    {
+        var userPath = url.StartsWith("/users/", StringComparison.OrdinalIgnoreCase);
+        if (allowPageLink)
+            userPath |= url.StartsWith("/users(", StringComparison.OrdinalIgnoreCase) ||
+                        url.StartsWith("/users%28", StringComparison.OrdinalIgnoreCase);
+        return userPath && !url.Contains('#') && !url.Contains('\\') && !url.Any(char.IsControl)
             ? url : throw InvalidResponse();
+    }
 
     public async Task<IReadOnlyList<GraphResult>> BatchAsync(IReadOnlyList<GraphRequest> requests, CancellationToken ct)
     {

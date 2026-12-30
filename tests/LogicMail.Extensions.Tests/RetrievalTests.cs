@@ -80,18 +80,64 @@ public sealed class RetrievalTests
         Assert.Equal("m1", (string?)Assert.Single(result["messageIds"]!));
     }
 
+    [Fact]
+    public async Task AcceptsWellKnownFolderAliasesRegardlessOfCase()
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Next(Page(), Root + "/mailFolders('SentItems')/messages"));
+        graph.Pages.Enqueue(Page());
+        await Run(graph, new JObject { ["folderId"] = "sentitems" });
+        Assert.Equal(2, graph.Gets.Count);
+    }
+
+    [Fact]
+    public async Task AcceptsQuotedKeysForTheSameFolderAndAttachmentCollection()
+    {
+        const string folder = "/users%28%27finance%40example.test%27%29/mailFolders('f%2F1')/messages";
+        const string files = Root + "/messages('A%2BB%2FC%3D')/attachments";
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Next(Page(), folder));
+        graph.Pages.Enqueue(Page(Message("A+B/C=")));
+        graph.Pages.Enqueue(Page(FileItem("a")));
+        graph.Read = url => Ok(url.Contains('?') ? Next(Page(), files) : FileItem("a", content: "YQ=="));
+        var result = await Run(graph, new JObject { ["folderId"] = "f/1" });
+        Assert.Equal(folder + "?$skiptoken=a%2Bb", graph.Gets[1]);
+        Assert.Equal(files + "?$skiptoken=a%2Bb", graph.Gets[2]);
+        Assert.Equal("A+B/C=", (string?)Assert.Single(result["messageIds"]!));
+    }
+
     [Theory]
     [InlineData("https://attacker.example/v1.0" + Messages)]
     [InlineData("https://graph.microsoft.com@attacker.example/v1.0" + Messages)]
     [InlineData("http://graph.microsoft.com/v1.0" + Messages)]
     [InlineData(Base + "/users/different/mailFolders/inbox/messages")]
     [InlineData(Base + Messages + "/attachments")]
+    [InlineData("https://graph.microsoft.com:8443/v1.0" + Messages)]
+    [InlineData("https://user@graph.microsoft.com/v1.0" + Messages)]
+    [InlineData("https://graph.microsoft.com/beta" + Messages)]
+    [InlineData(Base + "/users('finance%40example.test')/mailFolders('archive')/messages")]
+    [InlineData(Base + "/users('finance%40example.test')/mailFolders('inbox')/messages/extra")]
+    [InlineData(Base + "/users('finance%40example.test')/mailFolders('inbox')/messages#fragment")]
+    [InlineData(Base + "/users('finance%40example.test')/mailFolders('inbox)/messages")]
+    [InlineData(Base + Root + "/mailFolders('inbox%2Fmessages')/messages")]
     public async Task RejectsOtherPagingTargets(string target)
     {
         var graph = new FakeGraph();
         graph.Pages.Enqueue(new JObject { ["value"] = new JArray(), ["@odata.nextLink"] = target + "?$skip=1" });
         var error = await Assert.ThrowsAsync<MailException>(() => Run(graph));
         Assert.Equal("InvalidGraphResponse", error.Code);
+        Assert.Equal("InvalidPageLink", error.Reason);
+        Assert.Single(graph.Gets);
+    }
+
+    [Fact]
+    public async Task RejectsQuotedAttachmentLinkWithDifferentCaseSensitiveMessageId()
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Page(Message("XyZ")));
+        graph.Read = _ => Ok(Next(Page(), Root + "/messages('xyz')/attachments"));
+        var error = await Assert.ThrowsAsync<MailException>(() => Run(graph));
+        Assert.Equal("InvalidPageLink", error.Reason);
         Assert.Single(graph.Gets);
     }
 

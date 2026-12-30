@@ -209,6 +209,77 @@ public sealed class ProviderTests
         Assert.Empty(replies);
     }
 
+    [Fact]
+    public async Task FollowsOutlookPageLinksAcrossFiveEmailsWithoutSplittingOrRepeatingFiles()
+    {
+        const string first = "/v1.0/users/inbox%40example.test/mailFolders/inbox/messages";
+        const string second = "/v1.0/users('inbox%40example.test')/mailFolders('Inbox')/messages?%24top=2&%24skip=2";
+        const string third = "/v1.0/users/inbox@example.test/mailFolders(%27inbox%27)/messages?%24skiptoken=a%2Bb%2Fc%3D";
+        var paths = new Queue<string>([first, second, third]);
+        using var http = new HttpClient(new Handler(request =>
+        {
+            if (!request.StartsWith('{'))
+            {
+                var path = paths.Dequeue();
+                if (path == first) Assert.StartsWith(first + "?$top=2&", request);
+                else Assert.Equal(path, request);
+                int start = (2 - paths.Count) * 2;
+                var page = new JObject
+                {
+                    ["value"] = new JArray(Enumerable.Range(start, Math.Min(5 - start, 2))
+                        .Select(n => new JObject { ["id"] = $"m{n}" }))
+                };
+                if (paths.TryPeek(out var next))
+                    page["@odata.nextLink"] = "https://graph.microsoft.com" + next;
+                return Json(page.ToString());
+            }
+
+            var responses = new JArray();
+            foreach (var op in JObject.Parse(request)["requests"]!)
+            {
+                var path = op["url"]!.ToString().Split('?')[0].Split('/');
+                var message = path[4];
+                JObject FileItem(string id) => new()
+                {
+                    ["@odata.type"] = "#microsoft.graph.fileAttachment", ["id"] = id,
+                    ["name"] = $"{message}-{id}.csv", ["isInline"] = false, ["size"] = 1
+                };
+                var body = path[^1] == "attachments"
+                    ? new JObject { ["value"] = new JArray(Enumerable.Range(0, 4).Select(n => FileItem($"a{n}"))) }
+                    : FileItem(path[^1]);
+                if (path[^1] != "attachments") body["contentBytes"] = "YQ==";
+                responses.AddFirst(new JObject { ["id"] = op["id"], ["status"] = 200, ["body"] = body });
+            }
+            return Json(new JObject { ["responses"] = responses }.ToString());
+        }, includeQuery: true));
+        var provider = new LogicMailServiceOperationsProvider(_ => new GraphClient(http, new Credential()));
+        using var result = await provider.InvokeOperation("retrieveMailboxAttachments", Connection(),
+            new Request { Parameters = new() { ["pageSize"] = 2, ["batchSize"] = 20 } });
+        Assert.True(result.HttpStatus == HttpStatusCode.OK, result.Body["error"]?.ToString());
+        Assert.Empty(paths);
+        Assert.Equal(5, (int)result.Body["messagesScanned"]!);
+        Assert.Equal(new[] { "m0", "m1", "m2", "m3", "m4" }, result.Body["messageIds"]!.Values<string>());
+        Assert.Equal(20, result.Body["attachments"]!.Select(a => a["fileName"]!.ToString()).Distinct().Count());
+        Assert.Equal(20, (int)result.Body["totalBytes"]!);
+        Assert.Equal(5, (int)result.Body["graphHttpAttempts"]!);
+        Assert.Equal(28, (int)result.Body["graphOperationAttempts"]!);
+    }
+
+    [Fact]
+    public async Task PageFailureReportsReasonWithoutExposingMailboxOrPagingToken()
+    {
+        using var http = new HttpClient(new Handler(_ => Json("""
+            {"value":[],"@odata.nextLink":"https://graph.microsoft.com/v1.0/users('someone@example.test')/mailFolders('Inbox')/messages?$skiptoken=private"}
+            """)));
+        var provider = new LogicMailServiceOperationsProvider(_ => new GraphClient(http, new Credential()));
+        using var result = await provider.InvokeOperation("retrieveMailboxAttachments", Connection(), new Request());
+        Assert.Equal(HttpStatusCode.BadGateway, result.HttpStatus);
+        Assert.Equal("InvalidGraphResponse", (string?)result.Body["error"]!["code"]);
+        Assert.Equal("InvalidPageLink", (string?)result.Body["error"]!["reason"]);
+        Assert.DoesNotContain("example.test", result.Body.ToString());
+        Assert.DoesNotContain("private", result.Body.ToString());
+    }
+
     [Theory]
     [InlineData("0")]
     [InlineData("51")]
@@ -422,13 +493,14 @@ public sealed class ProviderTests
 
     private static HttpResponseMessage Json(string content) => new(HttpStatusCode.OK) { Content = new StringContent(content) };
 
-    private sealed class Handler(Func<string, HttpResponseMessage> respond) : HttpMessageHandler
+    private sealed class Handler(Func<string, HttpResponseMessage> respond, bool includeQuery = false) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Assert.Equal("Bearer synthetic", request.Headers.Authorization!.ToString());
             Assert.Equal("graph.microsoft.com", request.RequestUri!.Host);
-            if (request.Method == HttpMethod.Get) return respond(request.RequestUri.AbsolutePath);
+            if (request.Method == HttpMethod.Get)
+                return respond(includeQuery ? request.RequestUri.PathAndQuery : request.RequestUri.AbsolutePath);
             Assert.Equal("https://graph.microsoft.com/v1.0/$batch", request.RequestUri.AbsoluteUri);
             return respond(await request.Content!.ReadAsStringAsync(ct));
         }

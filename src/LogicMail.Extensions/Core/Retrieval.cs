@@ -272,16 +272,59 @@ internal static class Retrieval
     private static string? Next(JObject body, string collection)
     {
         if (body["@odata.nextLink"] == null) return null;
-        var link = Required(body, "@odata.nextLink");
-        if (!Uri.TryCreate(link, UriKind.Absolute, out var uri) ||
+        if (body["@odata.nextLink"] is not JValue { Value: string link } ||
+            link.Contains('\\') || link.Contains('#') || link.Any(char.IsControl) ||
+            !Uri.TryCreate(link, UriKind.Absolute, out var uri) ||
             uri.Scheme != "https" || uri.Host != "graph.microsoft.com" || !uri.IsDefaultPort ||
-            uri.UserInfo.Length > 0 || uri.Fragment.Length > 0 || uri.Query.Length == 0 ||
-            !Uri.UnescapeDataString(uri.AbsolutePath).Equals(
-                Uri.UnescapeDataString("/v1.0" + collection), StringComparison.OrdinalIgnoreCase))
-            throw InvalidResponse();
+            uri.UserInfo.Length > 0 || uri.Query.Length <= 1 ||
+            !SameCollection(uri.AbsolutePath, collection))
+            throw new MailException("InvalidGraphResponse", 502, "InvalidPageLink");
 
-        // Retain Graph's opaque paging query, but never accept a new request target.
-        return collection + uri.Query;
+        // GraphClient supplies the validated origin and v1.0 prefix. Keep the page
+        // path and opaque query together, including any encoded skip tokens.
+        return uri.PathAndQuery["/v1.0".Length..];
+    }
+
+    // https://learn.microsoft.com/graph/api/resources/mailfolder#well-known-folder-names
+    private static readonly HashSet<string> FolderNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "archive", "clutter", "conflicts", "conversationhistory", "deleteditems", "drafts",
+        "inbox", "junkemail", "localfailures", "msgfolderroot", "outbox", "recoverableitemsdeletions",
+        "scheduled", "searchfolders", "sentitems", "serverfailures", "syncissues"
+    };
+
+    private static bool SameCollection(string path, string collection)
+    {
+        // Both collections have two keyed resources: users/{mailbox}, then
+        // mailFolders/{folder} or messages/{message}. Outlook can independently
+        // change either key to OData syntax, e.g. mailFolders('Inbox').
+        const string prefix = "/v1.0/";
+        if (!path.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        var expected = collection.Split('/');
+        var parts = path[prefix.Length..].Split('/', 6);
+        int index = 0;
+        bool MatchKey(string resource, string escapedKey, StringComparison comparison)
+        {
+            if (index >= parts.Length) return false;
+            var segment = Uri.UnescapeDataString(parts[index++]);
+            var key = Uri.UnescapeDataString(escapedKey);
+            if (segment.Equals(resource, StringComparison.OrdinalIgnoreCase))
+                return index < parts.Length && Uri.UnescapeDataString(parts[index++]).Equals(key, comparison);
+
+            return segment.StartsWith(resource + "('", StringComparison.OrdinalIgnoreCase) &&
+                segment.EndsWith("')", StringComparison.Ordinal) &&
+                segment.Length >= resource.Length + 4 &&
+                segment[(resource.Length + 2)..^2].Equals(key.Replace("'", "''"), comparison);
+        }
+
+        // Split before decoding so an escaped slash inside an opaque ID stays
+        // inside that ID. Only the mailbox and well-known folder names ignore case.
+        return expected.Length == 6 &&
+            MatchKey("users", expected[2], StringComparison.OrdinalIgnoreCase) &&
+            MatchKey(expected[3], expected[4],
+                expected[3] == "mailFolders" && FolderNames.Contains(expected[4])
+                    ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) &&
+            index == parts.Length - 1 && parts[index].Equals(expected[5], StringComparison.OrdinalIgnoreCase);
     }
 
     private static MailException InvalidResponse() => new("InvalidGraphResponse", 502);

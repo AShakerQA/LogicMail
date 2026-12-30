@@ -71,7 +71,7 @@ public sealed partial class LogicMailServiceOperationsProvider : IServiceOperati
             result["graphOperationAttempts"] = graph.OperationAttempts;
             return new ServiceOperationResponse(result, HttpStatusCode.OK);
         }
-        catch (MailException ex) { return Failure(ex.Code, ex.Status); }
+        catch (MailException ex) { return Failure(ex.Code, ex.Status, ex.Reason); }
         catch (OperationCanceledException) { return Failure("CancelledOrTimedOut", 408); }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -92,7 +92,7 @@ public sealed partial class LogicMailServiceOperationsProvider : IServiceOperati
         return (mailbox, MailIdentity.Parse(connection));
     }
 
-    private static ServiceOperationResponse Failure(string code, int status)
+    private static ServiceOperationResponse Failure(string code, int status, string? reason = null)
     {
         var message = code switch
         {
@@ -103,11 +103,13 @@ public sealed partial class LogicMailServiceOperationsProvider : IServiceOperati
             "LimitExceeded" or "ResponseTooLarge" => "Reduce the scan size or process a smaller set of files.",
             "OperationNotSupported" => "Unknown LogicMail operation.",
             "CancelledOrTimedOut" => "The operation stopped. Check mailbox state before retrying a write.",
+            "InvalidGraphResponse" when reason == "InvalidPageLink" =>
+                "LogicMail rejected a Graph next-page link. Check the mailbox and collection path.",
+            "InvalidGraphResponse" => "Graph returned unexpected data while LogicMail was processing the response.",
             _ => "LogicMail could not complete the request. Check Graph access and mailbox state."
         };
-        return new ServiceOperationResponse(new JObject
-        {
-            ["error"] = new JObject { ["code"] = code, ["message"] = message }
-        }, (HttpStatusCode)status);
+        var error = new JObject { ["code"] = code, ["message"] = message };
+        if (reason != null) error["reason"] = reason;
+        return new ServiceOperationResponse(new JObject { ["error"] = error }, (HttpStatusCode)status);
     }
 }
