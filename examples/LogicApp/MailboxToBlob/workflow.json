@@ -1,0 +1,115 @@
+{
+  "definition": {
+    "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+    "contentVersion": "0.1.0.0",
+    "triggers": {
+      "manual": {
+        "type": "Request",
+        "kind": "Http",
+        "inputs": {
+          "method": "POST",
+          "schema": { "type": "object", "properties": {} }
+        },
+        "runtimeConfiguration": { "concurrency": { "runs": 1 } }
+      }
+    },
+    "actions": {
+      "Retrieve": {
+        "type": "ServiceProvider",
+        "inputs": {
+          "parameters": {
+            "folderId": "inbox",
+            "unreadOnly": true,
+            "excludeInline": true,
+            "allowedExtensions": [".csv"],
+            "pageSize": 5,
+            "maxMessages": 10,
+            "maxAttachments": 20,
+            "maxTotalBytes": 2097152
+          },
+          "serviceProviderConfiguration": {
+            "connectionName": "logicMail",
+            "operationId": "retrieveMailboxAttachments",
+            "serviceProviderId": "/serviceProviders/logicMail"
+          }
+        },
+        "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
+        "runAfter": {}
+      },
+      "Upload_all": {
+        "type": "Foreach",
+        "foreach": "@body('Retrieve')['attachments']",
+        "runtimeConfiguration": { "concurrency": { "repetitions": 1 } },
+        "actions": {
+          "Upload_blob": {
+            "type": "ServiceProvider",
+            "inputs": {
+              "parameters": {
+                "containerName": "logicmail-preview",
+                "blobName": "@concat(replace(replace(base64(item()['messageId']), '/', '_'), '+', '-'), '/', replace(replace(base64(item()['attachmentId']), '/', '_'), '+', '-'), '.csv')",
+                "content": "@base64ToBinary(item()['contentBytes'])",
+                "overrideIfExists": "true"
+              },
+              "serviceProviderConfiguration": {
+                "connectionName": "AzureBlob",
+                "operationId": "uploadBlob",
+                "serviceProviderId": "/serviceProviders/AzureBlob"
+              }
+            },
+            "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
+            "runAfter": {}
+          }
+        },
+        "runAfter": { "Retrieve": ["Succeeded"] }
+      },
+      "Completion_enabled": {
+        "type": "If",
+        "expression": "@and(equals(appsetting('LogicMail_EnableCompletion'), 'true'), greater(length(body('Retrieve')['messageIds']), 0))",
+        "actions": {
+          "Complete": {
+            "type": "ServiceProvider",
+            "inputs": {
+              "parameters": {
+                "messageIds": "@body('Retrieve')['messageIds']",
+                "markAsRead": true
+              },
+              "serviceProviderConfiguration": {
+                "connectionName": "logicMail",
+                "operationId": "completeMailboxProcessing",
+                "serviceProviderId": "/serviceProviders/logicMail"
+              },
+              "retryPolicy": { "type": "none" }
+            },
+            "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
+            "runAfter": {}
+          },
+          "Check_completion": {
+            "type": "If",
+            "expression": "@equals(body('Complete')['allSucceeded'], true)",
+            "actions": {},
+            "else": {
+              "actions": {
+                "Report_partial_failure": {
+                  "type": "Terminate",
+                  "inputs": {
+                    "runStatus": "Failed",
+                    "runError": {
+                      "code": "IncompleteMailboxUpdate",
+                      "message": "Review the test mailbox before retrying. Some messages may already be marked as read."
+                    }
+                  },
+                  "runAfter": {}
+                }
+              }
+            },
+            "runAfter": { "Complete": ["Succeeded"] }
+          }
+        },
+        "else": { "actions": {} },
+        "runAfter": { "Upload_all": ["Succeeded"] }
+      }
+    },
+    "outputs": {}
+  },
+  "kind": "Stateful"
+}

@@ -1,0 +1,221 @@
+using System.Net;
+using System.Reflection;
+using Azure.Core;
+using LogicMail.Extensions.Core;
+using Microsoft.Azure.WebJobs;
+using Microsoft.Azure.WebJobs.Host.Config;
+using Microsoft.Azure.WebJobs.Hosting;
+using Microsoft.Azure.Workflows.ServiceProviders.Abstractions;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.WindowsAzure.ResourceStack.Common.Collections;
+using Microsoft.WindowsAzure.ResourceStack.Common.Swagger.Entities;
+using Newtonsoft.Json.Linq;
+using Xunit;
+
+namespace LogicMail.Extensions.Tests;
+
+public sealed class ProviderTests
+{
+    private const string Mailbox = "inbox@example.test";
+    private static InsensitiveDictionary<JToken> Connection() => new() { ["mailbox"] = Mailbox };
+
+    [Fact]
+    public void StartupRegistersJustTheTwoExpectedActionsWithTypedOutputs()
+    {
+        Assert.Contains(typeof(LogicMailStartup).Assembly.GetCustomAttributes<WebJobsStartupAttribute>(),
+            descriptor => descriptor.WebJobsStartupType == typeof(LogicMailStartup));
+        var builder = new Builder();
+        builder.Services.AddSingleton<ServiceOperationsProvider>();
+        new LogicMailStartup().Configure(builder);
+        using var services = builder.Services.BuildServiceProvider();
+        Assert.Single(services.GetServices<IExtensionConfigProvider>().OfType<LogicMailExtension>());
+        var registry = services.GetRequiredService<ServiceOperationsProvider>();
+        var provider = Assert.IsType<LogicMailServiceOperationsProvider>(
+            registry.LoadServiceOperationsProvider("/serviceProviders/logicMail"));
+        var api = provider.GetService();
+        Assert.Equal("LogicMail", api.Properties.DisplayName);
+        Assert.Equal("data", api.Properties.IconUri.Scheme);
+        var connection = Assert.IsType<ConnectionParameters>(api.Properties.ConnectionParameters);
+        Assert.Equal("true", connection.AdditionalParameters["mailbox"].UIDefinition.Constraints.Required);
+        Assert.Equal("false", connection.AdditionalParameters["managedIdentityClientId"].UIDefinition.Constraints.Required);
+        Assert.Equal(2, provider.GetOperations(false).Count());
+        var read = registry.GetServiceOperationUsingOperationId(api.Id, "retrieveMailboxAttachments", true).Properties.Manifest;
+        var write = registry.GetServiceOperationUsingOperationId(api.Id, "completeMailboxProcessing", true).Properties.Manifest;
+        Assert.Equal(SwaggerSchemaType.Array, read.Inputs.Properties["senders"].Type);
+        var attachments = read.Outputs.Properties["body"].Properties["attachments"];
+        Assert.Equal(SwaggerSchemaType.String, attachments.Items.Properties["contentBytes"].Type);
+        Assert.Equal("messageIds", Assert.Single(write.Inputs.Required));
+        Assert.Equal(SwaggerSchemaType.Boolean, write.Outputs.Properties["body"].Properties["allSucceeded"].Type);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("../me")]
+    [InlineData("a@b/c")]
+    [InlineData("x@b?token")]
+    public async Task InvalidMailboxesFailBeforeAcquiringCredentials(string mailbox)
+    {
+        var provider = new LogicMailServiceOperationsProvider(_ => throw new InvalidOperationException());
+        using var response = await provider.InvokeOperation("retrieveMailboxAttachments", new() { ["mailbox"] = mailbox }, new Request());
+        Assert.Equal(HttpStatusCode.BadRequest, response.HttpStatus);
+        Assert.Equal("InvalidConnection", (string?)response.Body["error"]!["code"]);
+    }
+
+    [Fact]
+    public async Task InvalidIdentityDoesNotFallBackAndMisspelledFiltersAreNotIgnored()
+    {
+        var provider = new LogicMailServiceOperationsProvider(_ => throw new InvalidOperationException());
+        var connection = Connection();
+        connection["managedIdentityClientId"] = "no";
+        using var badId = await provider.InvokeOperation("retrieveMailboxAttachments", connection, new Request());
+        Assert.Equal("InvalidConnection", (string?)badId.Body["error"]!["code"]);
+        using var typo = await provider.InvokeOperation("retrieveMailboxAttachments", Connection(),
+            new Request { Parameters = new() { ["sender"] = "unexpected" } });
+        Assert.Equal("InvalidInput", (string?)typo.Body["error"]!["code"]);
+        using var other = await provider.InvokeOperation("sendMail", Connection(), new Request());
+        Assert.Equal("OperationNotSupported", (string?)other.Body["error"]!["code"]);
+    }
+
+    [Fact]
+    public async Task ProviderThroughMockHttpReadsContentThenCompletesOnce()
+    {
+        var clientId = Guid.NewGuid();
+        var connection = Connection();
+        connection["managedIdentityClientId"] = clientId.ToString();
+        var replies = new Queue<string>([
+            """{"value":[{"id":"msg"}]}""",
+            """{"responses":[{"id":"0","status":200,"body":{"value":[{"@odata.type":"#microsoft.graph.fileAttachment","id":"a","name":"file.csv","isInline":false,"size":1}]}}]}""",
+            """{"responses":[{"id":"0","status":200,"body":{"@odata.type":"#microsoft.graph.fileAttachment","id":"a","name":"file.csv","isInline":false,"contentBytes":"YQ=="}}]}""",
+            """{"responses":[{"id":"0","status":200,"body":{"isRead":true}}]}""",
+            """{"responses":[{"id":"0","status":201,"body":{"id":"new-id"}}]}"""
+        ]);
+        using var http = new HttpClient(new Handler(_ => Json(replies.Dequeue())));
+        var provider = new LogicMailServiceOperationsProvider(id =>
+        {
+            Assert.Equal(clientId, id);
+            return new GraphClient(http, new Credential());
+        });
+
+        using var read = await provider.InvokeOperation("retrieveMailboxAttachments", connection, new Request());
+        Assert.Equal(HttpStatusCode.OK, read.HttpStatus);
+        Assert.Equal("YQ==", (string?)read.Body["attachments"]![0]!["contentBytes"]);
+        using var write = await provider.InvokeOperation("completeMailboxProcessing", connection, new Request
+        {
+            Parameters = new()
+            {
+                ["markAsRead"] = true, ["destinationFolderId"] = "archive",
+                ["messageIds"] = read.Body["messageIds"]!
+            }
+        });
+        Assert.Equal(HttpStatusCode.OK, write.HttpStatus);
+        Assert.True((bool)write.Body["allSucceeded"]!);
+        Assert.Equal("new-id", (string?)write.Body["results"]![0]!["movedMessageId"]);
+        Assert.Equal(3, (int)read.Body["graphHttpAttempts"]!);
+        Assert.Equal(2, (int)write.Body["graphOperationAttempts"]!);
+        Assert.Empty(replies);
+    }
+
+    [Fact]
+    public async Task ShuffledBatchRetriesOnlyTheThrottledMember()
+    {
+        int count = 0;
+        using var http = new HttpClient(new Handler(request =>
+        {
+            var batch = (JArray)JObject.Parse(request)["requests"]!;
+            Assert.All(batch, item => Assert.Equal("application/json", (string?)item["headers"]!["Content-Type"]));
+            if (++count == 1)
+            {
+                Assert.Equal(3, batch.Count);
+                return Json("""
+                    {"responses":[{"id":"2","status":403},{"id":"1","status":429,"headers":{"retry-after":"0"}},{"id":"0","status":200}]}
+                    """);
+            }
+            Assert.Equal("1", (string?)Assert.Single(batch)["id"]);
+            return Json("""{"responses":[{"id":"1","status":200}]}""");
+        }));
+        var graph = new GraphClient(http, new Credential());
+        var result = await Completion.RunAsync(graph, Mailbox, new JObject
+        {
+            ["messageIds"] = new JArray("a", "b", "c"), ["markAsRead"] = true
+        }, default);
+        Assert.Equal(2, count);
+        Assert.Equal(2, graph.HttpAttempts);
+        Assert.Equal(4, graph.OperationAttempts);
+        Assert.Equal(2, (int)result["successful"]!);
+        Assert.Equal("Failed", (string?)result["results"]![2]!["markStatus"]);
+    }
+
+    [Theory]
+    [InlineData("""{"responses":[]}""")]
+    [InlineData("""{"responses":[{"id":"0","status":201},{"id":"0","status":201}]}""")]
+    [InlineData("""{"responses":[{"id":"x","status":201},{"id":"1","status":201}]}""")]
+    public async Task MalformedMoveBatchNeverReplays(string payload)
+    {
+        int count = 0;
+        using var http = new HttpClient(new Handler(_ => { count++; return Json(payload); }));
+        var result = await Completion.RunAsync(new GraphClient(http, new Credential()), Mailbox, new JObject
+        {
+            ["messageIds"] = new JArray("a", "b"), ["destinationFolderId"] = "archive"
+        }, default);
+        Assert.Equal(1, count);
+        Assert.False((bool)result["allSucceeded"]!);
+        Assert.All(result["results"]!, r => Assert.Equal("Unknown", (string?)r["moveStatus"]));
+    }
+
+    [Fact]
+    public async Task OuterThrottleStopsAfterTwoRetriesAndDoesNotExposeGraphBody()
+    {
+        int calls = 0;
+        using var http = new HttpClient(new Handler(_ =>
+        {
+            calls++;
+            var reply = Json("sensitive error detail");
+            reply.StatusCode = HttpStatusCode.TooManyRequests;
+            reply.Headers.RetryAfter = new(TimeSpan.Zero);
+            return reply;
+        }));
+        var provider = new LogicMailServiceOperationsProvider(_ => new GraphClient(http, new Credential()));
+        using var response = await provider.InvokeOperation("retrieveMailboxAttachments", Connection(), new Request());
+        Assert.Equal(HttpStatusCode.TooManyRequests, response.HttpStatus);
+        Assert.DoesNotContain("sensitive", response.Body.ToString());
+        Assert.Equal(3, calls);
+    }
+
+    private static HttpResponseMessage Json(string content) => new(HttpStatusCode.OK) { Content = new StringContent(content) };
+
+    private sealed class Handler(Func<string, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal("Bearer synthetic", request.Headers.Authorization!.ToString());
+            Assert.Equal("graph.microsoft.com", request.RequestUri!.Host);
+            if (request.Method == HttpMethod.Get) return respond("");
+            Assert.Equal("https://graph.microsoft.com/v1.0/$batch", request.RequestUri.AbsoluteUri);
+            return respond(await request.Content!.ReadAsStringAsync(ct));
+        }
+    }
+
+    private sealed class Credential : TokenCredential
+    {
+        public override AccessToken GetToken(TokenRequestContext context, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public override ValueTask<AccessToken> GetTokenAsync(TokenRequestContext context, CancellationToken cancellationToken)
+        {
+            Assert.Equal("https://graph.microsoft.com/.default", Assert.Single(context.Scopes));
+            return ValueTask.FromResult(new AccessToken("synthetic", DateTimeOffset.UtcNow.AddHours(1)));
+        }
+    }
+
+    private sealed class Request : ServiceOperationRequest
+    {
+        public Request() => Parameters = new();
+        public override Task<ServiceProviderAuthenticationToken> GetAuthenticationToken(string authenticationIdentifier) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class Builder : IWebJobsBuilder
+    {
+        public IServiceCollection Services { get; } = new ServiceCollection();
+    }
+}

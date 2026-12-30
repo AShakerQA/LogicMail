@@ -1,0 +1,174 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using Azure.Core;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+namespace LogicMail.Extensions.Core;
+
+// One client per invocation. The HTTP pool and managed identity credential live across runs.
+internal sealed class GraphClient(HttpClient http, TokenCredential credential) : IGraph
+{
+    private const string Endpoint = "https://graph.microsoft.com/v1.0";
+    private const int MaxRetries = 2;
+    private const int MaxResponseBytes = 16 * 1024 * 1024;
+
+    public int HttpAttempts { get; private set; }
+    public int OperationAttempts { get; private set; }
+
+    public Task<JObject> GetAsync(string url, CancellationToken ct) =>
+        SendAsync(ValidatePath(url), null, ct);
+
+    private static string ValidatePath(string url) =>
+        url.StartsWith("/users/", StringComparison.Ordinal) && !url.Contains('#') &&
+        !url.Contains('\\') && !url.Any(char.IsControl)
+            ? url : throw InvalidResponse();
+
+    public async Task<IReadOnlyList<GraphResult>> BatchAsync(IReadOnlyList<GraphRequest> requests, CancellationToken ct)
+    {
+        var results = new List<GraphResult>(requests.Count);
+        foreach (var page in requests.Chunk(20))
+            results.AddRange(await SubmitAsync(page, ct));
+        return results;
+    }
+
+    private static JObject Operation(GraphRequest request, int index)
+    {
+        var operation = new JObject
+        {
+            ["id"] = index.ToString(CultureInfo.InvariantCulture),
+            ["method"] = request.Method,
+            ["url"] = ValidatePath(request.Url)
+        };
+        if (request.Body != null)
+        {
+            operation["headers"] = new JObject { ["Content-Type"] = "application/json" };
+            operation["body"] = request.Body;
+        }
+        return operation;
+    }
+
+    private async Task<GraphResult[]> SubmitAsync(GraphRequest[] page, CancellationToken ct)
+    {
+        var results = new GraphResult[page.Length];
+        var pending = Enumerable.Range(0, page.Length).ToArray();
+        for (int attempt = 0; ; attempt++)
+        {
+            var batch = new JObject { ["requests"] = new JArray(pending.Select(i => Operation(page[i], i))) };
+            var retry = new List<int>();
+            var delay = TimeSpan.Zero;
+            try
+            {
+                var response = await SendAsync("/$batch", batch, ct);
+                if (response["responses"] is not JArray replies || replies.Count != pending.Length)
+                    throw InvalidResponse();
+
+                var expected = pending.ToHashSet();
+                foreach (var item in replies)
+                {
+                    if (item is not JObject reply || reply["id"]?.Type != JTokenType.String ||
+                        !int.TryParse((string?)reply["id"], NumberStyles.None, CultureInfo.InvariantCulture, out var index)
+                        || !expected.Remove(index) || reply["status"]?.Type != JTokenType.Integer ||
+                        !int.TryParse(reply["status"]!.ToString(), out int status) || status is < 100 or > 599)
+                        throw InvalidResponse();
+
+                    results[index] = new GraphResult(status, reply["body"] as JObject);
+                    if (status == 429 && attempt < MaxRetries)
+                    {
+                        var headers = reply["headers"] as JObject;
+                        var wait = RetryDelay(headers?.GetValue("Retry-After", StringComparison.OrdinalIgnoreCase)?.ToString(), attempt);
+                        if (wait > delay) delay = wait;
+                        retry.Add(index);
+                    }
+                }
+            }
+            catch (Exception e) when (attempt > 0 && e is MailException or OperationCanceledException)
+            {
+                // A retry response was lost. Keep known outcomes from the original batch.
+                foreach (var index in pending) results[index] = new GraphResult(0, null);
+                return results;
+            }
+
+            if (retry.Count == 0) return results;
+            try { await Task.Delay(delay, ct); }
+            catch (OperationCanceledException) { return results; } // No retry submitted yet.
+            pending = retry.ToArray();
+        }
+    }
+
+    private static TimeSpan RetryDelay(string? value, int attempt)
+    {
+        if (RetryConditionHeaderValue.TryParse(value, out var retry))
+        {
+            var delay = retry.Delta ?? retry.Date!.Value - DateTimeOffset.UtcNow;
+            // The overall action deadline will cancel before a long Retry-After expires.
+            return TimeSpan.FromSeconds(Math.Clamp(delay.TotalSeconds, 0, 120));
+        }
+        return TimeSpan.FromSeconds(1 << attempt);
+    }
+
+    private async Task<JObject> SendAsync(string url, JObject? batch, CancellationToken ct)
+    {
+        try
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                var token = await credential.GetTokenAsync(
+                    new TokenRequestContext(["https://graph.microsoft.com/.default"]), ct);
+                using var request = new HttpRequestMessage(batch == null ? HttpMethod.Get : HttpMethod.Post, Endpoint + url);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Token);
+                if (batch != null)
+                    request.Content = new StringContent(batch.ToString(Formatting.None), Encoding.UTF8, "application/json");
+
+                HttpAttempts++;
+                OperationAttempts += (batch?["requests"] as JArray)?.Count ?? 1;
+                using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (response.StatusCode == HttpStatusCode.TooManyRequests && attempt < MaxRetries)
+                {
+                    var delay = RetryDelay(response.Headers.RetryAfter?.ToString(), attempt);
+                    response.Dispose();
+                    await Task.Delay(delay, ct);
+                    continue;
+                }
+                if (response.StatusCode != HttpStatusCode.OK)
+                    throw new MailException("GraphRequestFailed", (int)response.StatusCode is >= 400 and <= 599
+                        ? (int)response.StatusCode : 502);
+
+                if (response.Content.Headers.ContentLength > MaxResponseBytes)
+                    throw new MailException("ResponseTooLarge", 413);
+                using var stream = await response.Content.ReadAsStreamAsync(ct);
+                using var buffer = new MemoryStream();
+                var chunk = new byte[81920];
+                int count;
+                while ((count = await stream.ReadAsync(chunk, ct)) > 0)
+                {
+                    if (buffer.Length + count > MaxResponseBytes)
+                        throw new MailException("ResponseTooLarge", 413);
+                    buffer.Write(chunk, 0, count);
+                }
+
+                buffer.Position = 0;
+                using var reader = new JsonTextReader(new StreamReader(buffer))
+                {
+                    DateParseHandling = DateParseHandling.None, MaxDepth = 32
+                };
+                var result = JObject.Load(reader, new JsonLoadSettings
+                {
+                    DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error
+                });
+                if (reader.Read()) throw InvalidResponse();
+                return result;
+            }
+        }
+        catch (Azure.Identity.AuthenticationFailedException) { throw new MailException("IdentityUnavailable", 502); }
+        catch (JsonException) { throw InvalidResponse(); }
+        catch (Exception e) when (e is HttpRequestException or IOException)
+        {
+            throw new MailException("GraphUnavailable", 502);
+        }
+    }
+
+    private static MailException InvalidResponse() => new("InvalidGraphResponse", 502);
+}

@@ -1,0 +1,26 @@
+using Newtonsoft.Json.Linq;
+
+namespace LogicMail.Extensions.Core;
+
+internal sealed record GraphRequest(string Method, string Url, JObject? Body = null);
+internal sealed record GraphResult(int Status, JObject? Body);
+
+internal interface IGraph
+{
+    // URLs start with /users/... relative to Graph v1.0. One result per input in order.
+    Task<JObject> GetAsync(string url, CancellationToken ct);
+    Task<IReadOnlyList<GraphResult>> BatchAsync(IReadOnlyList<GraphRequest> requests, CancellationToken ct);
+}
+
+internal sealed class MailException(string code, int status = 400) : Exception(code)
+{
+    public string Code => Message;
+    public int Status => status;
+}
+
+internal static class GraphId
+{
+    internal static bool IsValid(JToken? id) =>
+        id?.Type == JTokenType.String && (string?)id is { Length: > 0 and <= 1024 } value &&
+        value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '+' or '/' or '=');
+}
