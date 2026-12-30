@@ -1,7 +1,9 @@
 # LogicMail
 
-[![Preview](https://github.com/AShakerQA/LogicMail/actions/workflows/preview.yml/badge.svg)](https://github.com/AShakerQA/LogicMail/actions/workflows/preview.yml)
-[![License](https://img.shields.io/badge/license-MIT-purple)](LICENSE)
+[![NuGet](https://img.shields.io/nuget/vpre/LogicMail.Extensions?color=blue)](https://www.nuget.org/packages/LogicMail.Extensions)
+[![Downloads](https://img.shields.io/nuget/dt/LogicMail.Extensions?color=brightgreen)](https://www.nuget.org/packages/LogicMail.Extensions)
+[![Preview](https://github.com/AShakerQA/LogicMail/actions/workflows/preview.yml/badge.svg?branch=main)](https://github.com/AShakerQA/LogicMail/actions/workflows/preview.yml)
+[![License](https://img.shields.io/badge/license-MIT-purple)](https://github.com/AShakerQA/LogicMail/blob/main/LICENSE)
 
 <img align="left" src="docs/images/logicmail.png" width="64" height="64" alt="LogicMail envelope" />
 
@@ -9,7 +11,7 @@ LogicMail adds two built-in actions to **Azure Logic Apps Standard**. Retrieve f
 
 <br clear="left" />
 
-**LogicMail.Extensions · 0.1.0-preview.1** · [Install the preview](docs/preview.md) · [Try the sample](examples/README.md) · [Troubleshoot a run](docs/troubleshooting.md)
+**[LogicMail.Extensions · 0.1.0-preview.1](https://www.nuget.org/packages/LogicMail.Extensions/0.1.0-preview.1)** · [Install the preview](docs/preview.md) · [Try the sample](examples/README.md) · [Troubleshoot a run](docs/troubleshooting.md)
 
 ## Find the actions
 
