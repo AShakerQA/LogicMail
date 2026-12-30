@@ -50,6 +50,37 @@ public sealed class RetrievalTests
     }
 
     [Fact]
+    public async Task SubjectFilterPreservesSpacesAtBothBoundaries()
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Page(Message("prefix", "ProInvoice 42"), Message("suffix", "New InvoiceSummary"),
+            Message("match", "New INVOICE 42")));
+        graph.Read = url => Ok(url.Contains('?') ? Page(FileItem("a")) : FileItem("a", content: "QQ=="));
+
+        var body = await Run(graph, new JObject { ["subjectContains"] = " Invoice " });
+
+        Assert.Equal(3, body["messagesScanned"]);
+        Assert.Equal("match", (string?)Assert.Single(body["attachments"]!)["messageId"]);
+        Assert.Equal("match", (string?)Assert.Single(body["messageIds"]!));
+        Assert.Equal(new[] { 1, 1 }, graph.BatchSizes);
+    }
+
+    [Fact]
+    public async Task SubjectLengthIncludesBoundarySpaces()
+    {
+        var graph = new FakeGraph();
+        var filter = new string('x', 255) + " ";
+        var error = await Assert.ThrowsAsync<MailException>(() =>
+            Run(graph, new JObject { ["subjectContains"] = filter + " " }));
+        Assert.Equal("InvalidInput", error.Code);
+        Assert.Empty(graph.Gets);
+
+        graph.Pages.Enqueue(Page());
+        await Run(graph, new JObject { ["subjectContains"] = filter });
+        Assert.Single(graph.Gets);
+    }
+
+    [Fact]
     public async Task PagesBothCollectionsAndCapsMessageScan()
     {
         var graph = new FakeGraph();
@@ -157,6 +188,8 @@ public sealed class RetrievalTests
     [InlineData("{unreadOnly:'true'}")]
     [InlineData("{allowOutOfOrder:'false'}")]
     [InlineData("{allowedExtensions:['csv']}")]
+    [InlineData("{subjectContains:'   '}")]
+    [InlineData("{subjectContains:'Invoice\\n'}")]
     [InlineData("{senders:[null]}")]
     public async Task InvalidOptionsFailBeforeReading(string input)
     {

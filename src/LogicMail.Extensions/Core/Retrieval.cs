@@ -61,7 +61,8 @@ internal static class Retrieval
             throw new MailException("InvalidInput");
 
         var senders = Strings(inputs, "senders", 320);
-        var subject = Text(inputs, "subjectContains", 256, "");
+        // Boundary spaces are part of the literal filter. Dropping them can select unrelated mail.
+        var subject = Text(inputs, "subjectContains", 256, "", trim: false);
         var limits = RetrievalLimits.Parse(inputs, connectionMB);
 
         var user = "/users/" + Uri.EscapeDataString(mailbox);
@@ -355,13 +356,16 @@ internal static class Retrieval
         _ => throw new MailException("InvalidInput")
     };
 
-    private static string Text(JObject inputs, string key, int max, string fallback) =>
-        inputs[key] == null ? fallback : Validate(inputs[key]!, max);
+    private static string Text(JObject inputs, string key, int max, string fallback, bool trim = true) =>
+        inputs[key] == null ? fallback : Validate(inputs[key]!, max, trim);
 
-    private static string Validate(JToken value, int max)
+    private static string Validate(JToken value, int max, bool trim = true)
     {
-        if (value.Type != JTokenType.String || ((string?)value)?.Trim() is not { Length: > 0 } text
-            || text.Length > max || text.Any(char.IsControl)) throw new MailException("InvalidInput");
+        if (value.Type != JTokenType.String || (string?)value is not { } text)
+            throw new MailException("InvalidInput");
+        if (trim) text = text.Trim();
+        if (string.IsNullOrWhiteSpace(text) || text.Length > max || text.Any(char.IsControl))
+            throw new MailException("InvalidInput");
         return text;
     }
 
