@@ -81,6 +81,58 @@ public sealed class RetrievalTests
     }
 
     [Fact]
+    public async Task RejectsAnEmptyMessagePageThatLinksToItselfBeforeRepeatingTheGet()
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Next(Page(), Messages, "same"));
+        graph.Pages.Enqueue(Next(Page(), Messages, "same"));
+
+        var error = await Assert.ThrowsAsync<MailException>(() => Run(graph));
+
+        Assert.Equal("InvalidGraphResponse", error.Code);
+        Assert.Equal("InvalidPageLink", error.Reason);
+        Assert.Equal(2, graph.Gets.Count);
+        Assert.Equal(Messages + "?$skiptoken=same", graph.Gets[1]);
+        Assert.Empty(graph.BatchSizes);
+    }
+
+    [Fact]
+    public async Task RejectsACycleAcrossMessagePagesEvenWhenTheyRepeatASourceMessage()
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Next(Page(Message("m1")), Messages, "a"));
+        graph.Pages.Enqueue(Next(Page(Message("m2")), Messages, "b"));
+        graph.Pages.Enqueue(Next(Page(Message("m1")), Messages, "a"));
+
+        var error = await Assert.ThrowsAsync<MailException>(() => Run(graph));
+
+        Assert.Equal("InvalidGraphResponse", error.Code);
+        Assert.Equal("InvalidPageLink", error.Reason);
+        Assert.Equal(3, graph.Gets.Count);
+        Assert.Equal(Messages + "?$skiptoken=a", graph.Gets[1]);
+        Assert.Equal(Messages + "?$skiptoken=b", graph.Gets[2]);
+        Assert.Empty(graph.BatchSizes);
+    }
+
+    [Fact]
+    public async Task FollowsDistinctMessagePageLinksAcrossAnEmptyIntermediatePage()
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Next(Page(Message("m1")), Messages, "a"));
+        graph.Pages.Enqueue(Next(Page(), Messages, "b"));
+        graph.Pages.Enqueue(Page(Message("m2")));
+        graph.Read = url => Ok(url.Contains('?') ? Page(FileItem("a")) : FileItem("a", content: "QQ=="));
+
+        var result = await Run(graph);
+
+        Assert.Equal(3, graph.Gets.Count);
+        Assert.Equal(2, result["messagesScanned"]);
+        Assert.Equal(new[] { "m1", "m2" }, result["messageIds"]!.Values<string>());
+        Assert.False((bool)result["scanLimitReached"]!);
+        Assert.False((bool)result["hasMoreMessages"]!);
+    }
+
+    [Fact]
     public async Task PagesBothCollectionsAndCapsMessageScan()
     {
         var graph = new FakeGraph();

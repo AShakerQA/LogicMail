@@ -115,6 +115,17 @@ internal sealed class GraphClient(HttpClient http, TokenCredential credential) :
                     }
                 }
             }
+            catch (MailException e) when (e.Code == "GraphRequestFailed" && e.Status is 401 or 403 or 429)
+            {
+                // Graph rejected the entire envelope. A retry only contained the pending members.
+                foreach (var index in pending) results[index] = new GraphResult(e.Status, null, BatchRejected: true);
+                return results;
+            }
+            catch (MailException e) when (attempt > 0 && e.Code == "IdentityUnavailable")
+            {
+                // Token acquisition failed before sending the retry. Keep the original 429s.
+                return results;
+            }
             catch (Exception e) when (attempt > 0 && e is MailException or OperationCanceledException)
             {
                 // A retry response was lost. Keep known outcomes from the original batch.
@@ -161,7 +172,12 @@ internal sealed class GraphClient(HttpClient http, TokenCredential credential) :
                 {
                     var delay = RetryDelay(response.Headers.RetryAfter?.ToString(), attempt);
                     response.Dispose();
-                    await Task.Delay(delay, ct);
+                    try { await Task.Delay(delay, ct); }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        // The deadline interrupted backoff, before any new request was sent.
+                        throw new MailException("GraphRequestFailed", 429);
+                    }
                     continue;
                 }
                 if (response.StatusCode != HttpStatusCode.OK)

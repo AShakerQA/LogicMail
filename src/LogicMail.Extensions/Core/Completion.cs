@@ -85,6 +85,11 @@ internal static class Completion
         {
             replies = await graph.BatchAsync(requests, ct);
         }
+        catch (MailException e) when (e.Code == "IdentityUnavailable")
+        {
+            // No authenticated write was sent. Leave these and later rows as NotAttempted.
+            return false;
+        }
         catch (Exception e) when (e is MailException or OperationCanceledException or HttpRequestException)
         {
             // The server may already have applied mutations. Don't resubmit a lost response.
@@ -112,6 +117,8 @@ internal static class Completion
                 item[status] = result.Status is >= 400 and < 500 and not 408 ? "Failed" : Unknown;
             }
         }
-        return true;
+        // Preserve successful rows, but don't start a move or another batch after
+        // exhausted throttling, an envelope rejection or a lost retry response.
+        return !replies.Any(r => r.BatchRejected || r.Status is 429 or 0);
     }
 }

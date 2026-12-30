@@ -425,6 +425,132 @@ public sealed class ProviderTests
         Assert.Equal("", (string?)response.Body["attachments"]![0]!["contentBytes"]);
     }
 
+    [Theory]
+    [InlineData(401, 1)]
+    [InlineData(403, 1)]
+    [InlineData(429, 3)]
+    public async Task BatchedReadPreservesRejectionWithoutLeakingGraphBody(int status, int attempts)
+    {
+        int calls = 0;
+        using var http = new HttpClient(new Handler(request =>
+        {
+            if (++calls == 1) return Json("""{"value":[{"id":"m1"}]}""");
+            Assert.Single((JArray)JObject.Parse(request)["requests"]!);
+            return Json($$$"""
+                {"responses":[{"id":"0","status":{{{status}}},"headers":{"Retry-After":"0"},"body":{"message":"private-detail"}}]}
+                """);
+        }));
+        var provider = new LogicMailServiceOperationsProvider(_ => new GraphClient(http, new Credential()));
+        using var response = await provider.InvokeOperation("retrieveMailboxAttachments", Connection(), new Request());
+        Assert.Equal((HttpStatusCode)status, response.HttpStatus);
+        Assert.Equal("GraphReadFailed", (string?)response.Body["error"]!["code"]);
+        Assert.DoesNotContain("private-detail", response.Body.ToString());
+        Assert.Equal(1 + attempts, calls);
+    }
+
+    [Theory]
+    [InlineData(401, 1)]
+    [InlineData(403, 1)]
+    [InlineData(429, 3)]
+    public async Task RejectedOuterBatchPreservesStatusAndStopsBeforeNextPage(int status, int attempts)
+    {
+        int calls = 0;
+        using var http = new HttpClient(new Handler(request =>
+        {
+            calls++;
+            var batch = (JArray)JObject.Parse(request)["requests"]!;
+            Assert.Equal(20, batch.Count);
+            Assert.DoesNotContain("m21/move", request);
+            var reply = Json("""{"error":{"message":"private-detail"}}""");
+            reply.StatusCode = (HttpStatusCode)status;
+            reply.Headers.RetryAfter = new(TimeSpan.Zero);
+            return reply;
+        }));
+        var provider = new LogicMailServiceOperationsProvider(_ => new GraphClient(http, new Credential()));
+        using var response = await provider.InvokeOperation("completeMailboxProcessing", Connection(), new Request
+        {
+            Parameters = new()
+            {
+                ["messageIds"] = new JArray(Enumerable.Range(1, 21).Select(i => $"m{i}")),
+                ["destinationFolderId"] = "archive"
+            }
+        });
+        Assert.Equal(HttpStatusCode.OK, response.HttpStatus);
+        Assert.Equal(attempts, calls);
+        Assert.False((bool)response.Body["allSucceeded"]!);
+        Assert.DoesNotContain("private-detail", response.Body.ToString());
+        var rows = (JArray)response.Body["results"]!;
+        Assert.Equal(21, rows.Count);
+        Assert.All(rows.Take(20), row =>
+        {
+            Assert.Equal("Failed", (string?)row["moveStatus"]);
+            Assert.Equal(status, (int)row["moveHttpStatus"]!);
+        });
+        Assert.Equal("NotAttempted", (string?)rows[20]["moveStatus"]);
+        Assert.Null((int?)rows[20]["moveHttpStatus"]);
+    }
+
+    [Theory]
+    [InlineData(429)]
+    [InlineData(403)]
+    [InlineData(503)]
+    public async Task TerminalRetryKeepsKnownWritesAndStopsFurtherBatches(int lastStatus)
+    {
+        int sends = 0;
+        using var http = new HttpClient(new Handler(request =>
+        {
+            var batch = (JArray)JObject.Parse(request)["requests"]!;
+            int attempt = ++sends;
+            Assert.Equal(attempt == 1 ? 20 : 1, batch.Count);
+            if (attempt > 1) Assert.Equal("0", (string?)batch[0]!["id"]);
+            if (attempt == 3 && lastStatus != 429)
+                return new HttpResponseMessage((HttpStatusCode)lastStatus);
+            var responses = new JArray(batch.Select(row => (string?)row["id"] == "0"
+                ? new JObject { ["id"] = "0", ["status"] = 429,
+                    ["headers"] = new JObject { ["Retry-After"] = attempt == 3 ? "60" : "0" } }
+                : new JObject { ["id"] = row["id"], ["status"] = 200 }));
+            return Json(new JObject { ["responses"] = responses }.ToString());
+        }));
+        var graph = new GraphClient(http, new Credential());
+        var result = await Completion.RunAsync(graph, Mailbox, new JObject
+        {
+            ["messageIds"] = new JArray(Enumerable.Range(1, 21).Select(i => $"m{i}")),
+            ["markAsRead"] = true, ["destinationFolderId"] = "archive"
+        }, default);
+        Assert.Equal(3, sends);
+        Assert.Equal(22, graph.OperationAttempts);
+        var rows = (JArray)result["results"]!;
+        Assert.Equal(lastStatus == 503 ? "Unknown" : "Failed", (string?)rows[0]!["markStatus"]);
+        Assert.Equal(lastStatus == 503 ? (int?)null : lastStatus, (int?)rows[0]!["markHttpStatus"]);
+        Assert.All(rows.Skip(1).Take(19), r => Assert.Equal("Succeeded", (string?)r["markStatus"]));
+        Assert.Equal("NotAttempted", (string?)rows[20]!["markStatus"]);
+        Assert.All(rows, r => Assert.Equal("NotAttempted", (string?)r["moveStatus"]));
+        Assert.False((bool)result["allSucceeded"]!);
+    }
+
+    [Fact]
+    public async Task CancellingDuringOuterThrottleDelayKeepsTheKnownRejection()
+    {
+        using var deadline = new CancellationTokenSource();
+        using var http = new HttpClient(new Handler(_ =>
+        {
+            var reply = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            reply.Headers.RetryAfter = new(TimeSpan.FromMinutes(1));
+            deadline.CancelAfter(TimeSpan.FromMilliseconds(100));
+            return reply;
+        }));
+        var graph = new GraphClient(http, new Credential());
+        var result = await Completion.RunAsync(graph, Mailbox, new JObject
+        {
+            ["messageIds"] = new JArray("m1"), ["markAsRead"] = true
+        }, deadline.Token);
+
+        Assert.Equal(1, graph.HttpAttempts);
+        var row = Assert.Single(result["results"]!);
+        Assert.Equal("Failed", (string?)row["markStatus"]);
+        Assert.Equal(429, (int)row["markHttpStatus"]!);
+    }
+
     [Fact]
     public async Task ShuffledBatchRetriesOnlyTheThrottledMember()
     {

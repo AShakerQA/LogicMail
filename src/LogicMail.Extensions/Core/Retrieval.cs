@@ -108,12 +108,15 @@ internal static class Retrieval
 
         var ids = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var visitedPages = new HashSet<string>(StringComparer.Ordinal);
         int scanned = 0;
         bool more = false;
         string? url = messages + query;
         for (int page = 0; url != null; page++)
         {
-            // Guard against repeated or empty continuations without failing a usable page.
+            // Empty pages can be valid. Refuse to request the same continuation twice.
+            if (!visitedPages.Add(url))
+                throw new MailException("InvalidGraphResponse", 502, "InvalidPageLink");
             if (page >= RetrievalLimits.MessageCeiling)
             {
                 more = true;
@@ -266,6 +269,10 @@ internal static class Retrieval
         var requests = urls.Select(url => new GraphRequest("GET", url)).ToArray();
         var results = await graph.BatchAsync(requests, ct);
         if (results.Count != requests.Length) throw InvalidResponse();
+        // A successful batch envelope can contain a permission error or throttled read.
+        var rejection = results.FirstOrDefault(r => r.Status is 401 or 403 or 429);
+        if (rejection != null)
+            throw new MailException(rejection.BatchRejected ? "GraphRequestFailed" : "GraphReadFailed", rejection.Status);
         if (results.Any(r => r.Status != 200)) throw new MailException("GraphReadFailed", 502);
         return results.Select(r => r.Body ?? throw InvalidResponse()).ToArray();
     }
