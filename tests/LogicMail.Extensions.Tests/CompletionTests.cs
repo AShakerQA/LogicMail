@@ -96,6 +96,7 @@ public sealed class CompletionTests
     [InlineData(0, 0)]
     [InlineData(21, 2)]
     [InlineData(100, 5)]
+    [InlineData(500, 25)]
     public async Task MarkOnlyRespectsBatchLimitIncludingEmptyInput(int count, int expectedBatches)
     {
         var graph = new FakeGraph((_, items) => items.Select(_ => new GraphResult(200, null)).ToArray());
@@ -130,13 +131,13 @@ public sealed class CompletionTests
     }
 
     [Fact]
-    public async Task RejectsMoreThan100IdsBeforeAnyWrites()
+    public async Task RejectsMoreThan500IdsBeforeAnyWrites()
     {
         var graph = new FakeGraph((_, _) => throw new InvalidOperationException());
         await Assert.ThrowsAsync<MailException>(() => Completion.RunAsync(graph, Mailbox, new JObject
         {
             ["markAsRead"] = true,
-            ["messageIds"] = Ids(101)
+            ["messageIds"] = Ids(501)
         }, default));
         Assert.Empty(graph.Batches);
     }

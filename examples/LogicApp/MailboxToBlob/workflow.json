@@ -21,11 +21,13 @@
             "folderId": "inbox",
             "unreadOnly": true,
             "excludeInline": true,
+            "allowOutOfOrder": false,
             "allowedExtensions": [".csv"],
-            "pageSize": 5,
-            "maxMessages": 10,
-            "maxAttachments": 20,
-            "maxTotalBytes": 2097152
+            "pageSize": 25,
+            "maxMessages": 100,
+            "maxAttachments": 100,
+            "maxTotalSizeMB": 25,
+            "batchSize": 10
           },
           "serviceProviderConfiguration": {
             "connectionName": "logicMail",
@@ -36,31 +38,70 @@
         "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
         "runAfter": {}
       },
+      "Initialize_upload_failure": {
+        "type": "InitializeVariable",
+        "inputs": {
+          "variables": [{ "name": "uploadFailed", "type": "boolean", "value": false }]
+        },
+        "runAfter": { "Retrieve": ["Succeeded"] }
+      },
       "Upload_all": {
         "type": "Foreach",
         "foreach": "@body('Retrieve')['attachments']",
         "runtimeConfiguration": { "concurrency": { "repetitions": 1 } },
         "actions": {
-          "Upload_blob": {
-            "type": "ServiceProvider",
-            "inputs": {
-              "parameters": {
-                "containerName": "logicmail-preview",
-                "blobName": "@concat(replace(replace(base64(item()['messageId']), '/', '_'), '+', '-'), '/', replace(replace(base64(item()['attachmentId']), '/', '_'), '+', '-'), '.csv')",
-                "content": "@base64ToBinary(item()['contentBytes'])",
-                "overrideIfExists": "true"
+          "Continue_uploading": {
+            "type": "If",
+            "expression": "@equals(variables('uploadFailed'), false)",
+            "actions": {
+              "Upload_blob": {
+                "type": "ServiceProvider",
+                "inputs": {
+                  "parameters": {
+                    "containerName": "logicmail-preview",
+                    "blobName": "@concat(replace(replace(base64(item()['messageId']), '/', '_'), '+', '-'), '/', replace(replace(base64(item()['attachmentId']), '/', '_'), '+', '-'), '.csv')",
+                    "content": "@base64ToBinary(item()['contentBytes'])",
+                    "overrideIfExists": "true"
+                  },
+                  "serviceProviderConfiguration": {
+                    "connectionName": "AzureBlob",
+                    "operationId": "uploadBlob",
+                    "serviceProviderId": "/serviceProviders/AzureBlob"
+                  }
+                },
+                "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
+                "runAfter": {}
               },
-              "serviceProviderConfiguration": {
-                "connectionName": "AzureBlob",
-                "operationId": "uploadBlob",
-                "serviceProviderId": "/serviceProviders/AzureBlob"
+              "Record_upload_failure": {
+                "type": "SetVariable",
+                "inputs": { "name": "uploadFailed", "value": true },
+                "runAfter": { "Upload_blob": ["Failed", "TimedOut"] }
               }
             },
-            "runtimeConfiguration": { "secureData": { "properties": ["inputs", "outputs"] } },
+            "else": { "actions": {} },
             "runAfter": {}
           }
         },
-        "runAfter": { "Retrieve": ["Succeeded"] }
+        "runAfter": { "Initialize_upload_failure": ["Succeeded"] }
+      },
+      "Check_uploads": {
+        "type": "If",
+        "expression": "@or(variables('uploadFailed'), not(equals(actions('Upload_all')['status'], 'Succeeded')))",
+        "actions": {
+          "Report_upload_failure": {
+            "type": "Terminate",
+            "inputs": {
+              "runStatus": "Failed",
+              "runError": {
+                "code": "AttachmentUploadFailed",
+                "message": "Check the destination before retrying. No messages were marked as read."
+              }
+            },
+            "runAfter": {}
+          }
+        },
+        "else": { "actions": {} },
+        "runAfter": { "Upload_all": ["Succeeded", "Failed", "TimedOut"] }
       },
       "Completion_enabled": {
         "type": "If",
@@ -106,7 +147,7 @@
           }
         },
         "else": { "actions": {} },
-        "runAfter": { "Upload_all": ["Succeeded"] }
+        "runAfter": { "Check_uploads": ["Succeeded"] }
       }
     },
     "outputs": {}

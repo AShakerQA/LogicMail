@@ -12,6 +12,11 @@ internal interface IGraph
     Task<IReadOnlyList<GraphResult>> BatchAsync(IReadOnlyList<GraphRequest> requests, CancellationToken ct);
 }
 
+internal interface IRawGraph
+{
+    Task<string> GetBase64Async(string url, int expectedBytes, CancellationToken ct);
+}
+
 internal sealed class MailException(string code, int status = 400) : Exception(code)
 {
     public string Code => Message;

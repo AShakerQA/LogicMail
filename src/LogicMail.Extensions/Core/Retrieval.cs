@@ -5,9 +5,47 @@ namespace LogicMail.Extensions.Core;
 
 internal static class Retrieval
 {
-    private sealed record File(string MessageId, string AttachmentId, string Name, string Url);
+    private sealed record File(string MessageId, string AttachmentId, string Name, string Url, int Size);
 
-    internal static async Task<JObject> RunAsync(IGraph graph, string mailbox, JObject inputs, CancellationToken ct)
+    // Keep small JSON batches comfortably below the response limit after Base64 expansion.
+    private const int JsonBatchBytes = 2_000_000;
+
+    private sealed class Selection(RetrievalLimits limits)
+    {
+        internal List<File> Files { get; } = [];
+        internal JArray Deferred { get; } = new();
+        internal int Bytes { get; private set; }
+        internal int DeferredCount { get; private set; }
+
+        internal bool TryAdd(string messageId, List<File> candidates)
+        {
+            if (candidates.Count == 0) return true;
+            long bytes = candidates.Sum(f => (long)f.Size);
+            // Distinguish a message which needs a higher limit from one that can fit next time.
+            string? reason = candidates.Count > limits.MaxAttachments ? "TooManyAttachments"
+                : bytes > limits.MaxBytes ? "MessageTooLarge"
+                : candidates.Count > limits.MaxAttachments - Files.Count ? "AttachmentLimit"
+                : bytes > limits.MaxBytes - Bytes ? "ByteLimit"
+                : null;
+            if (reason == null)
+            {
+                Files.AddRange(candidates);
+                Bytes += (int)bytes;
+                return true;
+            }
+
+            DeferredCount += candidates.Count;
+            Deferred.Add(new JObject
+            {
+                ["messageId"] = messageId, ["attachmentCount"] = candidates.Count,
+                ["totalBytes"] = bytes, ["reason"] = reason
+            });
+            return false;
+        }
+    }
+
+    internal static async Task<JObject> RunAsync(IGraph graph, string mailbox, JObject inputs, CancellationToken ct,
+        int connectionMB = RetrievalLimits.MaxPayloadMB)
     {
         var folder = Text(inputs, "folderId", 1024, "inbox");
         if (!GraphId.IsValid(folder))
@@ -15,35 +53,34 @@ internal static class Retrieval
 
         bool unread = Flag(inputs, "unreadOnly");
         bool excludeInline = Flag(inputs, "excludeInline");
+        bool allowOutOfOrder = Flag(inputs, "allowOutOfOrder", fallback: false);
         var extensions = Strings(inputs, "allowedExtensions", 64);
         if (extensions.Any(s => s.Length < 2 || s[0] != '.' || s.IndexOfAny(['/', '\\']) >= 0))
             throw new MailException("InvalidInput");
 
         var senders = Strings(inputs, "senders", 320);
         var subject = Text(inputs, "subjectContains", 256, "");
-        int pageSize = Limit(inputs, "pageSize", 25, 100);
-        int maxMessages = Limit(inputs, "maxMessages", 25, 100);
-        int maxAttachments = Limit(inputs, "maxAttachments", 50, 500);
-        const int byteCeiling = 10 * 1024 * 1024;
-        int maxBytes = Limit(inputs, "maxTotalBytes", byteCeiling, byteCeiling);
-        int batchSize = Limit(inputs, "batchSize", 10, 20);
+        var limits = RetrievalLimits.Parse(inputs, connectionMB);
 
         var user = "/users/" + Uri.EscapeDataString(mailbox);
         var messages = $"{user}/mailFolders/{Uri.EscapeDataString(folder)}/messages";
 
         var (ids, scanned, more) = await ScanAsync(graph, messages, unread, excludeInline, senders,
-            subject, pageSize, maxMessages, ct);
-        var files = await DiscoverAsync(graph, user, ids, excludeInline, extensions, batchSize,
-            maxAttachments, maxBytes, ct);
-        var (output, totalBytes) = await DownloadAsync(graph, files, excludeInline, maxBytes, batchSize, ct);
+            subject, limits.PageSize, limits.MaxMessages, ct);
+        var selected = await DiscoverAsync(graph, user, ids, excludeInline, extensions, limits, allowOutOfOrder, ct);
+        var output = await DownloadAsync(graph, selected.Files, excludeInline, limits.BatchSize, ct);
 
         return new JObject
         {
             ["attachments"] = output,
-            ["messageIds"] = new JArray(files.Select(f => f.MessageId).Distinct(StringComparer.Ordinal)),
+            ["messageIds"] = new JArray(selected.Files.Select(f => f.MessageId).Distinct(StringComparer.Ordinal)),
             ["messagesScanned"] = scanned,
-            ["hasMoreMessages"] = more,
-            ["totalBytes"] = totalBytes
+            ["scanLimitReached"] = more,
+            ["capacityReached"] = selected.Deferred.Count > 0,
+            ["hasMoreMessages"] = more || selected.Deferred.Count > 0,
+            ["deferredMessages"] = selected.Deferred,
+            ["attachmentsDeferred"] = selected.DeferredCount,
+            ["totalBytes"] = selected.Bytes
         };
     }
 
@@ -55,8 +92,16 @@ internal static class Retrieval
         var filters = new List<string>();
         if (excludeInline) filters.Add("hasAttachments eq true");
         if (unread) filters.Add("isRead eq false");
-        var query = $"?$top={Math.Min(pageSize, maxMessages)}&$select=id,subject,from";
-        if (filters.Count > 0) query += "&$filter=" + Uri.EscapeDataString(string.Join(" and ", filters));
+        var query = $"?$top={Math.Min(pageSize, maxMessages)}&$select=id,subject,from,receivedDateTime" +
+                    "&$orderby=receivedDateTime%20asc";
+        if (filters.Count > 0)
+        {
+            // Outlook requires the sort property to be the first filter. Bound the scan
+            // to the start of this poll and preserve Graph's opaque continuation links.
+            var asOf = DateTimeOffset.UtcNow.UtcDateTime.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+            filters.Insert(0, "receivedDateTime le " + asOf);
+            query += "&$filter=" + Uri.EscapeDataString(string.Join(" and ", filters));
+        }
 
         var ids = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -65,7 +110,12 @@ internal static class Retrieval
         string? url = messages + query;
         for (int page = 0; url != null; page++)
         {
-            if (page >= 100) throw new MailException("LimitExceeded");
+            // Guard against repeated or empty continuations without failing a usable page.
+            if (page >= RetrievalLimits.MessageCeiling)
+            {
+                more = true;
+                break;
+            }
             var body = await graph.GetAsync(url, ct);
             foreach (var token in Page(body))
             {
@@ -97,22 +147,23 @@ internal static class Retrieval
         return (ids, scanned, more);
     }
 
-    private static async Task<List<File>> DiscoverAsync(
+    private static async Task<Selection> DiscoverAsync(
         IGraph graph, string user, List<string> ids, bool excludeInline, HashSet<string> extensions,
-        int batchSize, int maxAttachments, int maxBytes, CancellationToken ct)
+        RetrievalLimits limits, bool allowOutOfOrder, CancellationToken ct)
     {
         // Discover all qualifying files before downloading any content. Never expose
         // completion IDs for only a subset of a message's eligible attachments.
-        var files = new List<File>();
-        long declaredBytes = 0;
-        foreach (var group in ids.Chunk(batchSize))
+        var selection = new Selection(limits);
+        foreach (var group in ids.Chunk(limits.BatchSize))
         {
             var paths = group.Select(id => $"{user}/messages/{Uri.EscapeDataString(id)}/attachments").ToArray();
             var pages = await ReadBatch(graph, paths.Select(p => p + "?$select=id,name,size,isInline"), ct);
             for (int i = 0; i < group.Length; i++)
             {
                 var body = pages[i];
+                var candidates = new List<File>();
                 var attachmentIds = new HashSet<string>(StringComparer.Ordinal);
+                var continuations = new HashSet<string>(StringComparer.Ordinal);
                 for (int page = 1; ; page++)
                 {
                     foreach (var token in Page(body))
@@ -130,32 +181,51 @@ internal static class Retrieval
                         if (!attachmentIds.Add(id)) throw InvalidResponse();
                         if (item["size"]?.Type != JTokenType.Integer ||
                             !int.TryParse(item["size"]!.ToString(), out int size) || size < 0) throw InvalidResponse();
-                        declaredBytes += size;
-                        if (files.Count == maxAttachments || declaredBytes > maxBytes)
-                            throw new MailException("LimitExceeded");
-                        files.Add(new File(group[i], id, name, paths[i] + "/" + Uri.EscapeDataString(id)));
+                        candidates.Add(new File(group[i], id, name, paths[i] + "/" + Uri.EscapeDataString(id), size));
                     }
 
                     var next = Next(body, paths[i]);
                     if (next == null) break;
-                    if (page >= 20) throw new MailException("LimitExceeded");
+                    // One attachment per page must still allow the full file limit.
+                    if (!continuations.Add(next)) throw InvalidResponse();
+                    if (page >= RetrievalLimits.FileCeiling) throw new MailException("LimitExceeded");
                     body = await graph.GetAsync(next, ct);
                 }
+                if (!selection.TryAdd(group[i], candidates) && !allowOutOfOrder) return selection;
             }
         }
 
-        return files;
+        return selection;
     }
 
-    private static async Task<(JArray, int)> DownloadAsync(
-        IGraph graph, List<File> files, bool excludeInline, int maxBytes, int batchSize, CancellationToken ct)
+    private static async Task<JArray> DownloadAsync(
+        IGraph graph, List<File> files, bool excludeInline, int batchSize, CancellationToken ct)
     {
         var output = new JArray();
-        int totalBytes = 0;
-        foreach (var group in files.Chunk(batchSize))
+        int offset = 0;
+        while (offset < files.Count)
         {
+            var first = files[offset];
+            if (first.Size > JsonBatchBytes)
+            {
+                // Do not buffer a large attachment inside a Graph JSON batch.
+                if (graph is not IRawGraph raw) throw InvalidResponse();
+                var content = await raw.GetBase64Async(first.Url + "/$value", first.Size, ct);
+                output.Add(Attachment(first, content));
+                offset++;
+                continue;
+            }
+
+            int start = offset, bytes = 0;
+            while (offset < files.Count && offset - start < batchSize &&
+                files[offset].Size <= JsonBatchBytes - bytes)
+            {
+                bytes += files[offset++].Size;
+            }
+
+            var group = files.GetRange(start, offset - start);
             var bodies = await ReadBatch(graph, group.Select(f => f.Url), ct);
-            for (int i = 0; i < group.Length; i++)
+            for (int i = 0; i < group.Count; i++)
             {
                 var file = group[i];
                 var body = bodies[i];
@@ -165,26 +235,21 @@ internal static class Retrieval
                     throw InvalidResponse();
 
                 var content = (string?)body["contentBytes"] ?? throw InvalidResponse();
-                if (content.Length > 4 * ((maxBytes - totalBytes + 2) / 3))
-                    throw new MailException("LimitExceeded");
-                // Validate and count bytes without allocating another copy of the payload.
-                if (!Base64.IsValid(content, out int length)) throw InvalidResponse();
-                totalBytes += length;
-                if (totalBytes > maxBytes) throw new MailException("LimitExceeded");
-
-                output.Add(new JObject
-                {
-                    ["messageId"] = file.MessageId,
-                    ["attachmentId"] = file.AttachmentId,
-                    ["fileName"] = file.Name,
-                    ["contentBytes"] = content,
-                    ["size"] = length
-                });
+                if (content.Length != 4 * ((file.Size + 2) / 3) ||
+                    !Base64.IsValid(content, out int length) || length != file.Size)
+                    throw InvalidResponse();
+                output.Add(Attachment(file, content));
             }
         }
 
-        return (output, totalBytes);
+        return output;
     }
+
+    private static JObject Attachment(File file, string content) => new()
+    {
+        ["messageId"] = file.MessageId, ["attachmentId"] = file.AttachmentId,
+        ["fileName"] = file.Name, ["contentBytes"] = content, ["size"] = file.Size
+    };
 
     private static async Task<JObject[]> ReadBatch(IGraph graph, IEnumerable<string> urls, CancellationToken ct)
     {
@@ -227,20 +292,12 @@ internal static class Retrieval
         item[key]?.Type == JTokenType.String && !string.IsNullOrWhiteSpace((string?)item[key])
             ? (string)item[key]! : throw InvalidResponse();
 
-    private static bool Flag(JObject inputs, string key) => inputs[key]?.Type switch
+    private static bool Flag(JObject inputs, string key, bool fallback = true) => inputs[key]?.Type switch
     {
-        null => true,
+        null => fallback,
         JTokenType.Boolean => (bool)inputs[key]!,
         _ => throw new MailException("InvalidInput")
     };
-
-    private static int Limit(JObject inputs, string key, int fallback, int ceiling)
-    {
-        if (inputs[key] == null) return fallback;
-        if (inputs[key]!.Type != JTokenType.Integer || !int.TryParse(inputs[key]!.ToString(), out int n)
-            || n < 1 || n > ceiling) throw new MailException("InvalidInput");
-        return n;
-    }
 
     private static string Text(JObject inputs, string key, int max, string fallback) =>
         inputs[key] == null ? fallback : Validate(inputs[key]!, max);

@@ -38,11 +38,22 @@ public sealed class ProviderTests
         var connection = Assert.IsType<ConnectionParameters>(api.Properties.ConnectionParameters);
         Assert.Equal("true", connection.AdditionalParameters["mailbox"].UIDefinition.Constraints.Required);
         Assert.Equal("false", connection.AdditionalParameters["managedIdentityClientId"].UIDefinition.Constraints.Required);
+        Assert.Equal(ConnectionStringType.IntegerType, connection.AdditionalParameters["maxPayloadMB"].Type);
+        Assert.Equal("false", connection.AdditionalParameters["maxPayloadMB"].UIDefinition.Constraints.Required);
         Assert.Equal(2, provider.GetOperations(false).Count());
         var read = registry.GetServiceOperationUsingOperationId(api.Id, "retrieveMailboxAttachments", true).Properties.Manifest;
         var write = registry.GetServiceOperationUsingOperationId(api.Id, "completeMailboxProcessing", true).Properties.Manifest;
         Assert.Equal(SwaggerSchemaType.Array, read.Inputs.Properties["senders"].Type);
-        var attachments = read.Outputs.Properties["body"].Properties["attachments"];
+        Assert.Equal(false, read.Inputs.Properties["allowOutOfOrder"].Default);
+        Assert.Null(read.Inputs.Properties["maxTotalSizeMB"].Default);
+        Assert.Null(read.Inputs.Properties["maxTotalBytes"].Default);
+        Assert.Equal(SwaggerSchemaType.Integer, read.Inputs.Properties["maxTotalSizeMB"].Type);
+        var fields = read.Outputs.Properties["body"].Properties;
+        Assert.Equal(SwaggerSchemaType.Boolean, fields["capacityReached"].Type);
+        Assert.Equal(SwaggerSchemaType.Boolean, fields["scanLimitReached"].Type);
+        Assert.Equal(SwaggerSchemaType.Integer, fields["attachmentsDeferred"].Type);
+        Assert.Equal(SwaggerSchemaType.String, fields["deferredMessages"].Items.Properties["reason"].Type);
+        var attachments = fields["attachments"];
         Assert.Equal(SwaggerSchemaType.String, attachments.Items.Properties["contentBytes"].Type);
         Assert.Equal("messageIds", Assert.Single(write.Inputs.Required));
         Assert.Equal(SwaggerSchemaType.Boolean, write.Outputs.Properties["body"].Properties["allSucceeded"].Type);
@@ -113,6 +124,111 @@ public sealed class ProviderTests
         Assert.Equal(3, (int)read.Body["graphHttpAttempts"]!);
         Assert.Equal(2, (int)write.Body["graphOperationAttempts"]!);
         Assert.Empty(replies);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("51")]
+    [InlineData("true")]
+    [InlineData("1.5")]
+    [InlineData("'5 MB'")]
+    [InlineData("null")]
+    public async Task InvalidConnectionLimitsFailBeforeOpeningGraph(string value)
+    {
+        var provider = new LogicMailServiceOperationsProvider(_ => throw new InvalidOperationException());
+        var connection = Connection();
+        connection["maxPayloadMB"] = JToken.Parse(value);
+        using var response = await provider.InvokeOperation("retrieveMailboxAttachments", connection, new Request());
+        Assert.Equal(HttpStatusCode.BadRequest, response.HttpStatus);
+        Assert.Equal("InvalidConnection", (string?)response.Body["error"]!["code"]);
+    }
+
+    [Fact]
+    public async Task FiveAttachmentsFitExactlyAt25MBAndTheNextEmailIsLeftAlone()
+    {
+        const int size = 5_000_000;
+        var connection = Connection();
+        connection["maxPayloadMB"] = "25";
+        var attachments = new JArray(Enumerable.Range(0, 5).Select(i => new JObject
+        {
+            ["@odata.type"] = "#microsoft.graph.fileAttachment", ["name"] = $"{i}.csv",
+            ["id"] = $"a{i}", ["size"] = size, ["isInline"] = false
+        }));
+        int downloads = 0;
+        var bytes = new byte[size];
+        using var http = new HttpClient(new Handler(request =>
+        {
+            if (request.EndsWith("/messages", StringComparison.Ordinal))
+                return Json("""{"value":[{"id":"oldest"},{"id":"later"}]}""");
+            if (request.StartsWith('{'))
+            {
+                var requests = (JArray)JObject.Parse(request)["requests"]!;
+                Assert.Equal(2, requests.Count);
+                return Json(new JObject
+                {
+                    ["responses"] = new JArray(
+                        new JObject { ["id"] = "1", ["status"] = 200, ["body"] = new JObject { ["value"] = new JArray(attachments[0]) } },
+                        new JObject { ["id"] = "0", ["status"] = 200, ["body"] = new JObject { ["value"] = attachments } })
+                }.ToString());
+            }
+            Assert.EndsWith($"/messages/oldest/attachments/a{downloads}/$value", request);
+            bytes[0] = (byte)++downloads;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
+        }));
+        var provider = new LogicMailServiceOperationsProvider(_ => new GraphClient(http, new Credential()));
+        using var response = await provider.InvokeOperation("retrieveMailboxAttachments", connection, new Request
+        {
+            Parameters = new() { ["maxTotalSizeMB"] = 25, ["allowOutOfOrder"] = false }
+        });
+        Assert.Equal(HttpStatusCode.OK, response.HttpStatus);
+        var body = response.Body;
+        Assert.Equal(5, downloads);
+        Assert.Equal(25_000_000, (int)body["totalBytes"]!);
+        Assert.Equal("oldest", (string?)Assert.Single(body["messageIds"]!));
+        Assert.Equal("ByteLimit", (string?)Assert.Single(body["deferredMessages"]!)["reason"]);
+        Assert.Equal(7, (int)body["graphHttpAttempts"]!);
+        int sequence = 0;
+        foreach (var file in body["attachments"]!)
+        {
+            var content = (string)file["contentBytes"]!;
+            Assert.Equal(4 * ((size + 2) / 3), content.Length);
+            Assert.Equal(++sequence, Convert.FromBase64String(content[..4])[0]);
+        }
+        Assert.Equal(5, sequence);
+    }
+
+    [Fact]
+    public async Task ContentBatchesRespectBytesEvenBelowTheRequestCountLimit()
+    {
+        var sizes = new[] { 0, 1_000_000, 1_000_000, 1 };
+        var metadata = sizes.Select((size, i) => new JObject
+        {
+            ["@odata.type"] = "#microsoft.graph.fileAttachment", ["id"] = $"a{i}",
+            ["name"] = $"{i}.csv", ["size"] = size, ["isInline"] = false
+        }).ToArray();
+        var batches = new List<int>();
+        int index = 0;
+        using var http = new HttpClient(new Handler(request =>
+        {
+            if (!request.StartsWith('{')) return Json("""{"value":[{"id":"one"}]}""");
+            var members = (JArray)JObject.Parse(request)["requests"]!;
+            bool listing = ((string)members[0]!["url"]!).Contains("?$select");
+            if (!listing) batches.Add(members.Count);
+            var responses = new JArray();
+            foreach (var member in members)
+            {
+                var result = listing ? new JObject { ["value"] = new JArray(metadata) } : (JObject)metadata[index].DeepClone();
+                if (!listing) result["contentBytes"] = Convert.ToBase64String(new byte[sizes[index++]]);
+                responses.Add(new JObject { ["id"] = member["id"], ["status"] = 200, ["body"] = result });
+            }
+            return Json(new JObject { ["responses"] = responses }.ToString());
+        }));
+        var provider = new LogicMailServiceOperationsProvider(_ => new GraphClient(http, new Credential()));
+        using var response = await provider.InvokeOperation("retrieveMailboxAttachments", Connection(), new Request());
+        Assert.Equal(HttpStatusCode.OK, response.HttpStatus);
+        Assert.Equal(new[] { 3, 1 }, batches);
+        Assert.Equal(2_000_001, (int)response.Body["totalBytes"]!);
+        Assert.Equal("", (string?)response.Body["attachments"]![0]!["contentBytes"]);
     }
 
     [Fact]
@@ -189,7 +305,7 @@ public sealed class ProviderTests
         {
             Assert.Equal("Bearer synthetic", request.Headers.Authorization!.ToString());
             Assert.Equal("graph.microsoft.com", request.RequestUri!.Host);
-            if (request.Method == HttpMethod.Get) return respond("");
+            if (request.Method == HttpMethod.Get) return respond(request.RequestUri.AbsolutePath);
             Assert.Equal("https://graph.microsoft.com/v1.0/$batch", request.RequestUri.AbsoluteUri);
             return respond(await request.Content!.ReadAsStringAsync(ct));
         }

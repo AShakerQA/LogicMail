@@ -29,6 +29,8 @@ dotnet pack src/LogicMail.Extensions -c Release -o artifacts/feed
 python3 scripts/check_preview.py
 ```
 
+The **LogicMail-preview** CI artifact contains the NuGet package and the verified `LogicMail.Extensions.dll`. The DLL requires a compatible Standard host with dependencies and startup registration.
+
 The last command installs the local package into a temporary copy of the sample, checks the DLL hash and verifies a single startup entry in `bin/extensions.json`. No publishing or Azure credentials are involved. The pinned SDK can produce MSB3246 for its bundled `sentsepall.dll` and NETSDK1188 for ICU resource locales. Verify the host before use.
 
 For the quickest trial, build the [sample project](examples/LogicApp/LogicApp.csproj) directly. For a package-based Standard project, add `artifacts/feed` as a local NuGet source and use the exact version below in place of the project reference. Build and deploy the whole compatible application, including its dependencies and generated registration metadata.
@@ -49,12 +51,15 @@ Merge this entry under `serviceProviderConnections` in `connections.json`. The c
     "displayName": "Test mailbox",
     "parameterSetName": "connectionString",
     "parameterValues": {
-      "mailbox": "@appsetting('LogicMail_Mailbox')"
+      "mailbox": "@appsetting('LogicMail_Mailbox')",
+      "maxPayloadMB": 50
     },
     "serviceProvider": { "id": "/serviceProviders/logicMail" }
   }
 }
 ```
+
+The optional connection setting `maxPayloadMB` sets the maximum decoded attachment content per run. It accepts 1–50 decimal MB and defaults to 50. This is a LogicMail preview guardrail. Choose a lower ceiling for hosts with less memory or tighter downstream limits.
 
 Use a dedicated test mailbox with **Mail.Read** access. Enable **Mail.ReadWrite** only to test completion. Scope access using [Exchange Online application RBAC](https://learn.microsoft.com/graph/auth-limit-mailbox-access). Review existing organisation-wide grants since permissions are additive. The mailbox field and sender filter are configuration, not access controls.
 
@@ -71,20 +76,45 @@ The action accepts the following fields in `inputs.parameters`. Use native JSON 
 | `subjectContains` | omitted | Case-insensitive literal substring, up to 256 characters |
 | `allowedExtensions` | [] | Case-insensitive suffixes such as `[".csv",".xlsx"]` |
 | `pageSize` | 25 | 1–100 messages per page |
-| `maxMessages` | 25 | 1–100 messages scanned before local filters |
-| `maxAttachments` | 50 | 1–500 matching file attachments |
-| `maxTotalBytes` | 10485760 | 1–10485760 total bytes before Base64 encoding |
+| `maxMessages` | 100 | 1–500 messages scanned before local filters |
+| `maxAttachments` | 100 | 1–500 matching files returned per run |
+| `maxTotalSizeMB` | omitted | Optional lower size limit, 1 MB up to the connection ceiling. 1 MB = 1,000,000 bytes |
+| `maxTotalBytes` | omitted | Exact decoded bytes, 1 up to the connection ceiling. Use only when `maxTotalSizeMB` is omitted |
+| `allowOutOfOrder` | false | Enable to skip an email that cannot fit and consider later eligible messages |
 | `batchSize` | 10 | 1–20 requests per retrieval batch |
 
-The connector follows same-collection paging links within the scan budget. It requests attachment metadata first and batches content requests for eligible files. Embedded messages and reference attachments are skipped. A failed read, malformed file, or exceeded file/byte limit fails the retrieval instead of returning a partial set for acknowledgement. Reduce the scan window or isolate oversized messages. The preview buffers responses in memory and caps each Graph response at 16 MiB.
+### Ordering and recurring runs
 
-The output body contains `messagesScanned`, `totalBytes`, `hasMoreMessages`, `messageIds` and `attachments`. Each file exposes `messageId`, `attachmentId`, `fileName`, `size` in decoded bytes and `contentBytes` in Base64. Only messages contributing a matching file appear in `messageIds`. Treat mail and filenames as untrusted. Protect run history, use secure inputs and outputs, and avoid using filenames as destination paths.
+LogicMail asks Graph for messages in ascending `receivedDateTime` order. Graph determines the order of ties. The connector follows same-collection page links within the scan budget and keeps each email's matching files together. Embedded messages and reference attachments are skipped. Exact fits are accepted. A full run returns the files selected so far and only their distinct `messageIds`.
 
-**Scan boundary.** `hasMoreMessages` signals more mail beyond this run. There is no persistent cursor. New runs start at the first page. Repeated unmatched mail can prevent later messages being reached. Use a dedicated folder and check this signal during testing.
+For example, set `maxTotalSizeMB` to 25. Three emails arrive in order with 15, 12 and 4 MB of matching files. With successful delivery and completion after each run, the two modes behave as follows.
+
+| Setting | First run | Next run |
+|---|---|---|
+| Default `allowOutOfOrder: false` | 15 MB | 12 MB, then 4 MB |
+| Opt-in `allowOutOfOrder: true` | 15 MB, then 4 MB | 12 MB |
+
+For ordered delivery, serialize workflow runs and destination writes. Call **Complete mailbox processing** only after all required files have been delivered. With `unreadOnly: true`, mark the delivered messages as read or move them out of the source folder. Unacknowledged messages remain eligible on the next recurrence. Repeated delivery is possible after failures. Use stable destination keys and one consumer per folder. The [test workflow](examples/README.md) keeps mailbox writes off until explicitly enabled.
+
+**A single message can block the queue.** Five matching 5 MB files fit exactly in an empty 25 MB run. A larger group stays unread and blocks later mail in ordered mode until you raise the limit or handle that email separately. The connector never acknowledges a subset of a message.
+
+### Output and diagnostics
+
+The body contains `messagesScanned`, `totalBytes`, `messageIds` and `attachments`. Each file has `messageId`, `attachmentId`, `fileName`, `size` in decoded bytes and `contentBytes` in Base64. Treat mail and filenames as untrusted. Protect run history, use secure inputs and outputs, and avoid using filenames as destination paths.
+
+- `scanLimitReached` signals more mail beyond the scan window. `capacityReached` signals a known deferral. `hasMoreMessages` is true if either applies.
+- `deferredMessages` lists known deferrals with `messageId`, `attachmentCount`, `totalBytes` and `reason`. `attachmentsDeferred` counts their matching files. Ordered selection stops at the first deferral, so these counts exclude unexamined mail.
+- `ByteLimit` and `AttachmentLimit` indicate that the message can fit in a fresh run. `MessageTooLarge` and `TooManyAttachments` require different limits or separate handling.
+
+Each run starts at the first page. There is no persistent cursor. Unmatched mail can fill the scan window. Monitor repeated runs with no progress and avoid looping solely on `hasMoreMessages`.
+
+### Content limits
+
+LogicMail checks metadata before downloading. Small files share JSON batches with up to 2 MB of decoded content per batch. Larger files use individual Graph `/$value` downloads. The preview limits each Graph JSON response to 16 MiB and validates each download against its declared size. An incomplete or malformed download fails retrieval to prevent accidental acknowledgement. The returned Base64 payload is buffered in memory and takes roughly one third more space on the wire than the raw files, plus metadata.
 
 ## Complete mailbox processing
 
-Pass `messageIds` only after confirming delivery of **every required file** for those messages. Enable `markAsRead`, supply a `destinationFolderId` (ID or well-known folder), or do both. The action validates at most 100 supplied IDs, deduplicates case-sensitively, and accepts an empty array as a no-op when a mode is selected.
+Pass `messageIds` only after confirming delivery of **every required file** for those messages. Enable `markAsRead`, supply a `destinationFolderId` (ID or well-known folder), or do both. The action validates at most 500 supplied IDs, deduplicates case-sensitively, and accepts an empty array as a no-op when a mode is selected.
 
 ```json
 {

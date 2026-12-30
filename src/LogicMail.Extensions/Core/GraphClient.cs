@@ -9,7 +9,7 @@ using Newtonsoft.Json.Linq;
 namespace LogicMail.Extensions.Core;
 
 // One client per invocation. The HTTP pool and managed identity credential live across runs.
-internal sealed class GraphClient(HttpClient http, TokenCredential credential) : IGraph
+internal sealed class GraphClient(HttpClient http, TokenCredential credential) : IGraph, IRawGraph
 {
     private const string Endpoint = "https://graph.microsoft.com/v1.0";
     private const int MaxRetries = 2;
@@ -19,7 +19,32 @@ internal sealed class GraphClient(HttpClient http, TokenCredential credential) :
     public int OperationAttempts { get; private set; }
 
     public Task<JObject> GetAsync(string url, CancellationToken ct) =>
-        SendAsync(ValidatePath(url), null, ct);
+        SendAsync(ValidatePath(url), null, ReadJsonAsync, ct);
+
+    public Task<string> GetBase64Async(string url, int expectedBytes, CancellationToken ct)
+    {
+        if (expectedBytes is < 0 or > RetrievalLimits.MaxPayloadMB * RetrievalLimits.BytesPerMB || !url.EndsWith("/$value", StringComparison.Ordinal)
+            || url.Contains('?'))
+            throw InvalidResponse();
+
+        return SendAsync(ValidatePath(url), null, ReadRawAsync, ct);
+
+        async Task<string> ReadRawAsync(HttpContent content, CancellationToken token)
+        {
+            if (content.Headers.ContentLength is long length && length != expectedBytes)
+                throw InvalidResponse();
+
+            // Even if the response omits Content-Length, read only the approved size
+            // and one overflow probe. Never emit a partial or unexpectedly larger file.
+            using var stream = await content.ReadAsStreamAsync(token);
+            var buffer = new byte[expectedBytes + 1];
+            int count = await stream.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false,
+                cancellationToken: token);
+            if (count != expectedBytes) throw InvalidResponse();
+            token.ThrowIfCancellationRequested();
+            return Convert.ToBase64String(buffer, 0, count);
+        }
+    }
 
     private static string ValidatePath(string url) =>
         url.StartsWith("/users/", StringComparison.Ordinal) && !url.Contains('#') &&
@@ -61,7 +86,7 @@ internal sealed class GraphClient(HttpClient http, TokenCredential credential) :
             var delay = TimeSpan.Zero;
             try
             {
-                var response = await SendAsync("/$batch", batch, ct);
+                var response = await SendAsync("/$batch", batch, ReadJsonAsync, ct);
                 if (response["responses"] is not JArray replies || replies.Count != pending.Length)
                     throw InvalidResponse();
 
@@ -109,7 +134,8 @@ internal sealed class GraphClient(HttpClient http, TokenCredential credential) :
         return TimeSpan.FromSeconds(1 << attempt);
     }
 
-    private async Task<JObject> SendAsync(string url, JObject? batch, CancellationToken ct)
+    private async Task<T> SendAsync<T>(string url, JObject? batch,
+        Func<HttpContent, CancellationToken, Task<T>> read, CancellationToken ct)
     {
         try
         {
@@ -136,30 +162,7 @@ internal sealed class GraphClient(HttpClient http, TokenCredential credential) :
                     throw new MailException("GraphRequestFailed", (int)response.StatusCode is >= 400 and <= 599
                         ? (int)response.StatusCode : 502);
 
-                if (response.Content.Headers.ContentLength > MaxResponseBytes)
-                    throw new MailException("ResponseTooLarge", 413);
-                using var stream = await response.Content.ReadAsStreamAsync(ct);
-                using var buffer = new MemoryStream();
-                var chunk = new byte[81920];
-                int count;
-                while ((count = await stream.ReadAsync(chunk, ct)) > 0)
-                {
-                    if (buffer.Length + count > MaxResponseBytes)
-                        throw new MailException("ResponseTooLarge", 413);
-                    buffer.Write(chunk, 0, count);
-                }
-
-                buffer.Position = 0;
-                using var reader = new JsonTextReader(new StreamReader(buffer))
-                {
-                    DateParseHandling = DateParseHandling.None, MaxDepth = 32
-                };
-                var result = JObject.Load(reader, new JsonLoadSettings
-                {
-                    DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error
-                });
-                if (reader.Read()) throw InvalidResponse();
-                return result;
+                return await read(response.Content, ct);
             }
         }
         catch (Azure.Identity.AuthenticationFailedException) { throw new MailException("IdentityUnavailable", 502); }
@@ -168,6 +171,34 @@ internal sealed class GraphClient(HttpClient http, TokenCredential credential) :
         {
             throw new MailException("GraphUnavailable", 502);
         }
+    }
+
+    private static async Task<JObject> ReadJsonAsync(HttpContent content, CancellationToken ct)
+    {
+        if (content.Headers.ContentLength > MaxResponseBytes)
+            throw new MailException("ResponseTooLarge", 413);
+        using var stream = await content.ReadAsStreamAsync(ct);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[81920];
+        int count;
+        while ((count = await stream.ReadAsync(chunk, ct)) > 0)
+        {
+            if (buffer.Length + count > MaxResponseBytes)
+                throw new MailException("ResponseTooLarge", 413);
+            buffer.Write(chunk, 0, count);
+        }
+
+        buffer.Position = 0;
+        using var reader = new JsonTextReader(new StreamReader(buffer))
+        {
+            DateParseHandling = DateParseHandling.None, MaxDepth = 32
+        };
+        var result = JObject.Load(reader, new JsonLoadSettings
+        {
+            DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error
+        });
+        if (reader.Read()) throw InvalidResponse();
+        return result;
     }
 
     private static MailException InvalidResponse() => new("InvalidGraphResponse", 502);

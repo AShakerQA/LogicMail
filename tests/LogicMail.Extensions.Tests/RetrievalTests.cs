@@ -30,14 +30,19 @@ public sealed class RetrievalTests
         var result = await Run(graph, new JObject
         {
             ["allowedExtensions"] = new JArray(".CSV"), ["senders"] = new JArray("SUPPLIER@EXAMPLE.TEST"),
-            ["subjectContains"] = "report"
+            ["subjectContains"] = "report", ["maxTotalBytes"] = 1, ["maxAttachments"] = 1
         });
 
         var query = Uri.UnescapeDataString(Assert.Single(graph.Gets));
-        Assert.Contains("$filter=hasAttachments eq true and isRead eq false", query);
+        Assert.Contains("$orderby=receivedDateTime asc", query);
+        Assert.Contains("$filter=receivedDateTime ", query);
+        Assert.Contains(" and hasAttachments eq true and isRead eq false", query);
         Assert.Contains("$top=25", query);
         Assert.Equal(4, result["messagesScanned"]);
         Assert.False((bool)result["hasMoreMessages"]!);
+        Assert.False((bool)result["scanLimitReached"]!);
+        Assert.False((bool)result["capacityReached"]!);
+        Assert.Empty(result["deferredMessages"]!);
         Assert.Equal("m1", (string?)Assert.Single(result["messageIds"]!));
         Assert.Equal("QQ==", (string?)Assert.Single(result["attachments"]!)["contentBytes"]);
         Assert.Equal(1, result["totalBytes"]);
@@ -67,7 +72,11 @@ public sealed class RetrievalTests
         Assert.Equal(folder + "?$skiptoken=a%2Bb", graph.Gets[1]);
         Assert.Equal(Root + "/messages/m1/attachments?$skiptoken=a%2Bb", graph.Gets[2]);
         Assert.DoesNotContain("$filter", graph.Gets[0]);
+        Assert.Contains("$orderby=receivedDateTime asc", Uri.UnescapeDataString(graph.Gets[0]));
         Assert.True((bool)result["hasMoreMessages"]!);
+        Assert.True((bool)result["scanLimitReached"]!);
+        Assert.False((bool)result["capacityReached"]!);
+        Assert.Empty(result["deferredMessages"]!); // Unseen mail is not counted as known deferred work.
         Assert.Equal("m1", (string?)Assert.Single(result["messageIds"]!));
     }
 
@@ -88,12 +97,19 @@ public sealed class RetrievalTests
 
     [Theory]
     [InlineData("{pageSize:0}")]
-    [InlineData("{maxMessages:101}")]
+    [InlineData("{pageSize:101}")]
+    [InlineData("{maxMessages:501}")]
+    [InlineData("{maxAttachments:0}")]
     [InlineData("{maxAttachments:501}")]
     [InlineData("{batchSize:21}")]
-    [InlineData("{maxTotalBytes:10485761}")]
+    [InlineData("{maxTotalBytes:50000001}")]
+    [InlineData("{maxTotalBytes:0}")]
+    [InlineData("{maxTotalSizeMB:51}")]
+    [InlineData("{maxTotalSizeMB:0}")]
+    [InlineData("{maxTotalSizeMB:1,maxTotalBytes:1000000}")]
     [InlineData("{folderId:'..'}")]
     [InlineData("{unreadOnly:'true'}")]
+    [InlineData("{allowOutOfOrder:'false'}")]
     [InlineData("{allowedExtensions:['csv']}")]
     [InlineData("{senders:[null]}")]
     public async Task InvalidOptionsFailBeforeReading(string input)
@@ -105,12 +121,24 @@ public sealed class RetrievalTests
     }
 
     [Theory]
-    [InlineData(2, 1, "QQ==", 200, "LimitExceeded")]
-    [InlineData(1, 1, "QUE=", 200, "LimitExceeded")]
+    [InlineData("{maxTotalSizeMB:3}")]
+    [InlineData("{maxTotalBytes:2000001}")]
+    public async Task NeitherSizeOptionCanExceedTheConnectionLimit(string input)
+    {
+        var graph = new FakeGraph();
+        var error = await Assert.ThrowsAsync<MailException>(() =>
+            Retrieval.RunAsync(graph, Mailbox, JObject.Parse(input), default, connectionMB: 2));
+        Assert.Equal("InvalidInput", error.Code);
+        Assert.Empty(graph.Gets);
+    }
+
+    [Theory]
+    [InlineData(2, 8, "QQ==", 200, "InvalidGraphResponse")]
+    [InlineData(1, 1, "QUE=", 200, "InvalidGraphResponse")]
     [InlineData(1, 8, "bad", 200, "InvalidGraphResponse")]
     [InlineData(1, 8, null, 200, "InvalidGraphResponse")]
     [InlineData(1, 8, null, 404, "GraphReadFailed")]
-    public async Task AbortOnLimitsAndIncompleteDownloads(int declared, int max, string? content, int status, string code)
+    public async Task AbortOnChangedOrIncompleteDownloads(int declared, int max, string? content, int status, string code)
     {
         var graph = new FakeGraph();
         graph.Pages.Enqueue(Page(Message("m1")));
@@ -118,18 +146,224 @@ public sealed class RetrievalTests
             new GraphResult(status, FileItem("a", content: content));
         var error = await Assert.ThrowsAsync<MailException>(() => Run(graph, new JObject { ["maxTotalBytes"] = max }));
         Assert.Equal(code, error.Code);
-        if (declared > max) Assert.Single(graph.BatchSizes);
     }
 
-    [Fact]
-    public async Task NeverReturnsPartialMessageAtAttachmentLimit()
+    [Theory]
+    [InlineData("maxAttachments", "TooManyAttachments")]
+    [InlineData("maxTotalBytes", "MessageTooLarge")]
+    public async Task OversizedMessageAloneSucceedsWithoutDownloadingOrAcknowledgingAnyFiles(string limit, string reason)
     {
         var graph = new FakeGraph();
         graph.Pages.Enqueue(Page(Message("m1")));
         graph.Read = _ => Ok(Page(FileItem("a"), FileItem("b")));
-        var error = await Assert.ThrowsAsync<MailException>(() => Run(graph, new JObject { ["maxAttachments"] = 1 }));
-        Assert.Equal("LimitExceeded", error.Code);
+        var body = await Run(graph, new JObject { [limit] = 1 });
+        Assert.Empty(body["attachments"]!);
+        Assert.Empty(body["messageIds"]!);
+        Assert.Equal(0, body["totalBytes"]);
+        Assert.Equal(2, body["attachmentsDeferred"]);
+        Assert.True((bool)body["hasMoreMessages"]!);
+        Assert.False((bool)body["scanLimitReached"]!);
+        Assert.True((bool)body["capacityReached"]!);
+        var deferred = Assert.Single(body["deferredMessages"]!);
+        Assert.Equal("m1", (string?)deferred["messageId"]);
+        Assert.Equal(reason, (string?)deferred["reason"]);
         Assert.Single(graph.BatchSizes);
+    }
+
+    [Theory]
+    [InlineData("maxAttachments", "AttachmentLimit", null)]
+    [InlineData("maxTotalBytes", "ByteLimit", null)]
+    [InlineData("maxTotalBytes", "ByteLimit", false)]
+    [InlineData("maxAttachments", "AttachmentLimit", true)]
+    [InlineData("maxTotalBytes", "ByteLimit", true)]
+    public async Task OnlyExplicitOptInLetsLaterMailPassAWholeDeferredMessageAcrossMetadataPages(
+        string limit, string reason, bool? allowOutOfOrder)
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Next(Page(Message("first"), Message("middle")), Messages));
+        graph.Pages.Enqueue(Page(Message("last")));
+        graph.Pages.Enqueue(Page(FileItem("b2")));
+        var middle = Root + "/messages/middle/attachments";
+        graph.Read = url =>
+        {
+            if (url.StartsWith(middle + "?", StringComparison.Ordinal))
+                return Ok(Next(Page(FileItem("b1")), middle));
+            Assert.DoesNotContain("/middle/", url); // Neither b1 nor b2 may be downloaded.
+            if (allowOutOfOrder != true && !url.Contains('?')) Assert.DoesNotContain("/last/", url);
+            return Ok(url.Contains('?') ? Page(FileItem("x")) : FileItem("x", content: "QQ=="));
+        };
+        var options = new JObject { [limit] = 2, ["pageSize"] = 2 };
+        if (allowOutOfOrder.HasValue) options["allowOutOfOrder"] = allowOutOfOrder.Value;
+        var body = await Run(graph, options);
+
+        var expected = allowOutOfOrder == true ? new[] { "first", "last" } : new[] { "first" };
+        Assert.Equal(expected, body["messageIds"]!.Values<string>());
+        Assert.Equal(expected, body["attachments"]!.Select(a => (string?)a["messageId"]));
+        Assert.Equal(expected.Length, body["totalBytes"]);
+        Assert.Equal(2, body["attachmentsDeferred"]);
+        var deferred = Assert.Single(body["deferredMessages"]!);
+        Assert.Equal("middle", (string?)deferred["messageId"]);
+        Assert.Equal(2, deferred["attachmentCount"]);
+        Assert.Equal(2, deferred["totalBytes"]);
+        Assert.Equal(reason, (string?)deferred["reason"]);
+        Assert.True((bool)body["hasMoreMessages"]!);
+        Assert.True((bool)body["capacityReached"]!);
+    }
+
+    [Theory]
+    [InlineData("maxAttachments", "TooManyAttachments")]
+    [InlineData("maxTotalBytes", "MessageTooLarge")]
+    public async Task DefaultOrderStopsBeforeTheNextBatchWhenTheOldestMessageCannotFit(string limit, string reason)
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Page(Message("oldest"), Message("newest")));
+        graph.Read = url =>
+        {
+            Assert.Contains("/oldest/attachments?", url);
+            return Ok(Page(FileItem("a"), FileItem("b")));
+        };
+        var result = await Run(graph, new JObject { [limit] = 1, ["batchSize"] = 1 });
+        Assert.Empty(result["messageIds"]!);
+        Assert.Empty(result["attachments"]!);
+        Assert.True((bool)result["hasMoreMessages"]!);
+        var deferred = Assert.Single(result["deferredMessages"]!);
+        Assert.Equal("oldest", (string?)deferred["messageId"]);
+        Assert.Equal(reason, (string?)deferred["reason"]);
+        Assert.Equal(2, result["attachmentsDeferred"]);
+    }
+
+    [Fact]
+    public async Task DefaultSizeLimitAllowsFiftyDecimalMegabytesOnAFreshPage()
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Page(Message("first"), Message("second")));
+        graph.Read = url =>
+        {
+            if (url.Contains("/second/")) return Ok(Page(FileItem("b", size: 50_000_000)));
+            return Ok(url.Contains('?') ? Page(FileItem("a")) : FileItem("a", content: "QQ=="));
+        };
+        var result = await Run(graph);
+        Assert.Equal("first", (string?)Assert.Single(result["messageIds"]!));
+        Assert.Equal("ByteLimit", (string?)Assert.Single(result["deferredMessages"]!)["reason"]);
+    }
+
+    [Theory]
+    [InlineData("{maxTotalSizeMB:1}", 1_000_001, 50)]
+    [InlineData("{}", 2_000_001, 2)]
+    [InlineData("{}", 50_000_001, 50)]
+    [InlineData("{maxTotalSizeMB:50,maxMessages:500}", 50_000_001, 50)]
+    [InlineData("{maxTotalBytes:50000000}", 50_000_001, 50)]
+    public async Task OptInLetsLaterMailPassAnOversizedMessage(string options, int size, int connectionMB)
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Page(Message("large"), Message("small")));
+        graph.Read = url =>
+        {
+            if (url.Contains("/large/"))
+            {
+                Assert.Contains("$select", url);
+                return Ok(Page(FileItem("a", size: size)));
+            }
+            return Ok(url.Contains('?') ? Page(FileItem("b")) : FileItem("b", content: "YQ=="));
+        };
+        var inputs = JObject.Parse(options);
+        inputs["allowOutOfOrder"] = true;
+        var result = await Retrieval.RunAsync(graph, Mailbox, inputs, default, connectionMB);
+        Assert.Equal("small", (string?)Assert.Single(result["messageIds"]!));
+        Assert.Equal(1, result["totalBytes"]);
+        Assert.Equal("MessageTooLarge", (string?)Assert.Single(result["deferredMessages"]!)["reason"]);
+    }
+
+    [Fact]
+    public async Task SmallPagesCanExceedOneHundredRequestsWithoutLosingTheLastMatch()
+    {
+        var graph = new FakeGraph();
+        for (int i = 0; i < 100; i++)
+            graph.Pages.Enqueue(Next(Page(Message($"m{i}", "Ignore")), Messages, i.ToString()));
+        graph.Pages.Enqueue(Page(Message("last")));
+        graph.Read = url => Ok(url.Contains('?') ? Page(FileItem("a")) : FileItem("a", content: "QQ=="));
+
+        var body = await Run(graph, new JObject
+        {
+            ["pageSize"] = 1, ["maxMessages"] = 101, ["subjectContains"] = "Report"
+        });
+        Assert.Equal(101, body["messagesScanned"]);
+        Assert.Equal("last", (string?)Assert.Single(body["messageIds"]!));
+        Assert.False((bool)body["hasMoreMessages"]!);
+    }
+
+    [Fact]
+    public async Task OneAttachmentPerMetadataPageCanFillAnEntireMessage()
+    {
+        const int count = 500;
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Page(Message("one")));
+        var path = Root + "/messages/one/attachments";
+        graph.Read = url => Ok(url.Contains('?')
+            ? Next(Page(FileItem("a0")), path, "1")
+            : FileItem(url.Split('/').Last(), content: "QQ=="));
+        for (int i = 1; i < count; i++)
+        {
+            var page = Page(FileItem($"a{i}"));
+            graph.Pages.Enqueue(i == count - 1 ? page : Next(page, path, (i + 1).ToString()));
+        }
+        var result = await Run(graph, new JObject { ["maxAttachments"] = count });
+        Assert.Equal("one", (string?)Assert.Single(result["messageIds"]!));
+        Assert.Equal(count, result["attachments"]!.Count());
+        Assert.False((bool)result["capacityReached"]!);
+    }
+
+    [Fact]
+    public async Task RepeatedAttachmentPageNeverProducesAPartialCompletionId()
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Page(Message("one")));
+        var path = Root + "/messages/one/attachments";
+        graph.Read = url => Ok(Next(Page(FileItem("first")), path));
+        graph.Pages.Enqueue(Next(Page(), path));
+        var error = await Assert.ThrowsAsync<MailException>(() => Run(graph));
+        Assert.Equal("InvalidGraphResponse", error.Code);
+        Assert.Single(graph.BatchSizes);
+        Assert.Equal(2, graph.Gets.Count);
+    }
+
+    [Fact]
+    public async Task FailedUploadsRemainEligibleAndSuccessfulRecurrencesDrainTenUnreadMessages()
+    {
+        var unread = Enumerable.Range(0, 10).Select(n => $"m{n}").ToList();
+        var graph = new FakeGraph
+        {
+            Read = url => Ok(url.Contains('?') ? Page(FileItem("a")) : FileItem("a", content: "QQ==")),
+            MarkRead = id => Assert.True(unread.Remove(id))
+        };
+        var options = new JObject { ["maxTotalBytes"] = 3 };
+        async Task<JObject> Poll()
+        {
+            graph.Pages.Enqueue(Page(unread.Select(id => Message(id)).ToArray()));
+            var result = await Run(graph, options);
+            Assert.Contains("isRead eq false", Uri.UnescapeDataString(graph.Gets.Last()));
+            return result;
+        }
+
+        var failedUpload = await Poll(); // The destination failed. Do not call completion.
+        Assert.Equal(unread.Take(3), failedUpload["messageIds"]!.Values<string>());
+        foreach (int count in new[] { 3, 3, 3, 1 })
+        {
+            var result = await Poll();
+            var selected = result["messageIds"]!;
+            Assert.Equal(count, result["attachments"]!.Count());
+            Assert.Equal(unread.Take(count), selected.Values<string>());
+            Assert.Equal(unread.Count > count ? 1 : 0, (int)result["attachmentsDeferred"]!);
+            Assert.Equal(unread.Skip(count).Take(1), result["deferredMessages"]!.Select(m => (string?)m["messageId"]));
+            Assert.Equal(unread.Count > count, (bool)result["hasMoreMessages"]!);
+            var completed = await Completion.RunAsync(graph, Mailbox, new JObject
+            {
+                ["messageIds"] = selected, ["markAsRead"] = true
+            }, default);
+            Assert.True((bool)completed["allSucceeded"]!);
+        }
+        Assert.Empty(unread);
+        Assert.Empty((await Poll())["attachments"]!);
     }
 
     [Fact]
@@ -208,6 +442,7 @@ public sealed class RetrievalTests
         public List<string> Gets { get; } = [];
         public List<int> BatchSizes { get; } = [];
         public Func<string, GraphResult> Read { get; set; } = _ => throw new InvalidOperationException();
+        public Action<string>? MarkRead { get; init; }
 
         public Task<JObject> GetAsync(string url, CancellationToken ct)
         {
@@ -219,6 +454,16 @@ public sealed class RetrievalTests
         {
             Assert.InRange(requests.Count, 1, 20);
             BatchSizes.Add(requests.Count);
+            if (MarkRead != null && requests[0].Method == "PATCH")
+            {
+                foreach (var request in requests)
+                {
+                    Assert.Equal("PATCH", request.Method);
+                    Assert.True((bool)request.Body!["isRead"]!);
+                    MarkRead(request.Url.Split('/').Last());
+                }
+                return Task.FromResult<IReadOnlyList<GraphResult>>(requests.Select(_ => Ok(new JObject())).ToArray());
+            }
             Assert.All(requests, r => Assert.Equal("GET", r.Method));
             return Task.FromResult<IReadOnlyList<GraphResult>>(requests.Select(r => Read(r.Url)).ToArray());
         }

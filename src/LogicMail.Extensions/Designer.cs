@@ -1,3 +1,4 @@
+using LogicMail.Extensions.Core;
 using Microsoft.Azure.Workflows.ServiceProviders.Abstractions;
 using Microsoft.WindowsAzure.ResourceStack.Common.Collections;
 using Microsoft.WindowsAzure.ResourceStack.Common.Swagger.Entities;
@@ -31,15 +32,19 @@ public sealed partial class LogicMailServiceOperationsProvider
                 {
                     ["mailbox"] = ConnectionField("Mailbox", "Mailbox UPN or directory object ID.", true),
                     ["managedIdentityClientId"] = ConnectionField("Managed identity client ID",
-                        "Optional user-assigned client ID. Omit to use the system-assigned identity.", false)
+                        "Optional user-assigned client ID. Omit to use the system-assigned identity.", false),
+                    ["maxPayloadMB"] = ConnectionField("Maximum payload (MB)",
+                        "Optional decoded file ceiling per run, 1–50 decimal MB. Defaults to 50.", false,
+                        ConnectionStringType.IntegerType)
                 }
             }
         }
     };
 
-    private static ConnectionStringParameters ConnectionField(string name, string hint, bool required) => new()
+    private static ConnectionStringParameters ConnectionField(string name, string hint, bool required,
+        ConnectionStringType type = ConnectionStringType.StringType) => new()
     {
-        Type = ConnectionStringType.StringType,
+        Type = type,
         UIDefinition = new UIDefinition
         {
             DisplayName = name, Description = hint, Tooltip = hint,
@@ -112,11 +117,27 @@ public sealed partial class LogicMailServiceOperationsProvider
         ["allowedExtensions"] = ListOf("Allowed extensions", Text("Extension", "Include the dot, for example .csv.")),
         ["senders"] = ListOf("From addresses", Text("Exact email address")),
         ["subjectContains"] = Text("Subject contains", "Case-insensitive literal substring."),
-        ["pageSize"] = Limit("Messages per page", 25, 100),
-        ["maxMessages"] = Limit("Maximum messages to scan", 25, 100),
-        ["maxAttachments"] = Limit("Maximum files", 50, 500),
-        ["maxTotalBytes"] = Limit("Maximum total decoded bytes", 10485760, 10485760),
-        ["batchSize"] = Limit("Requests per Graph batch", 10, 20)
+        ["pageSize"] = Limit("Messages per page", 25, RetrievalLimits.PageCeiling),
+        ["maxMessages"] = Limit("Maximum messages to scan", 100, RetrievalLimits.MessageCeiling),
+        ["maxAttachments"] = Limit("Maximum files", 100, RetrievalLimits.FileCeiling),
+        ["maxTotalSizeMB"] = new()
+        {
+            Type = SwaggerSchemaType.Integer, Title = "Maximum file content per run (MB)",
+            Description = "Optional decimal MB up to the connection ceiling. Omit to use the ceiling.",
+            Minimum = 1, Maximum = RetrievalLimits.MaxPayloadMB
+        },
+        ["maxTotalBytes"] = new()
+        {
+            Type = SwaggerSchemaType.Integer, Title = "Maximum file content per run (bytes)",
+            Description = "Optional exact byte count. Use only when Maximum file content per run (MB) is omitted.",
+            Minimum = 1, Maximum = RetrievalLimits.MaxPayloadMB * RetrievalLimits.BytesPerMB
+        },
+        ["allowOutOfOrder"] = new()
+        {
+            Type = SwaggerSchemaType.Boolean, Title = "Allow out-of-order delivery", Default = false,
+            Description = "By default stop at the first email that cannot fit. Enable to look for smaller later emails."
+        },
+        ["batchSize"] = Limit("Requests per Graph batch", 10, RetrievalLimits.BatchCeiling)
     });
 
     private static SwaggerSchema RetrievalBody() => ObjectSchema(new()
@@ -127,9 +148,17 @@ public sealed partial class LogicMailServiceOperationsProvider
             ["fileName"] = Text("File name"), ["size"] = Number("File size in bytes"),
             ["contentBytes"] = Text("Base64 file content", "Use base64ToBinary for binary destinations.")
         })),
-        ["messageIds"] = ListOf("Matched message IDs", Text("Message ID")),
+        ["messageIds"] = ListOf("Selected message IDs", Text("Message ID")),
         ["messagesScanned"] = Number("Messages scanned"), ["totalBytes"] = Number("Total bytes"),
-        ["hasMoreMessages"] = Flag("More messages available")
+        ["scanLimitReached"] = Flag("More mail beyond scan window"),
+        ["capacityReached"] = Flag("Messages deferred by file or size limits"),
+        ["hasMoreMessages"] = Flag("More mail to check", "Includes deferred messages and mail beyond this scan."),
+        ["attachmentsDeferred"] = Number("Known deferred files"),
+        ["deferredMessages"] = ListOf("Deferred messages", ObjectSchema(new()
+        {
+            ["messageId"] = Text("Deferred message ID"), ["attachmentCount"] = Number("Matching files"),
+            ["totalBytes"] = Number("Matching bytes"), ["reason"] = Text("Deferral reason")
+        }))
     });
 
     private static SwaggerSchema CompletionInputs() => ObjectSchema(new()

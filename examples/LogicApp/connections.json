@@ -4,7 +4,8 @@
       "displayName": "Test mailbox",
       "parameterSetName": "connectionString",
       "parameterValues": {
-        "mailbox": "@appsetting('LogicMail_Mailbox')"
+        "mailbox": "@appsetting('LogicMail_Mailbox')",
+        "maxPayloadMB": 50
       },
       "serviceProvider": { "id": "/serviceProviders/logicMail" }
     },

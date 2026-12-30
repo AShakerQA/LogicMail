@@ -66,6 +66,7 @@ def verify():
         entries = [item for item in metadata["extensions"]
                    if item["typeName"].startswith(ID + ".LogicMailStartup,")]
         require(len(entries) == 1, "Expected one LogicMail startup registration")
+        (FEED / (ID + ".dll")).write_bytes(installed)
     print("Verified preview package, installed DLL and startup metadata.")
 
 

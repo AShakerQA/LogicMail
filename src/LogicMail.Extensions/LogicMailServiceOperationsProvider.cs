@@ -47,6 +47,8 @@ public sealed partial class LogicMailServiceOperationsProvider : IServiceOperati
                 return Failure("OperationNotSupported", 400);
 
             var (mailbox, clientId) = ReadConnection(connectionParameters);
+            connectionParameters.TryGetValue("maxPayloadMB", out var cap);
+            int connectionMB = RetrievalLimits.ConnectionCap(cap);
             if (serviceOperationRequest?.Parameters is not { } parameters)
                 return Failure("InvalidInput", 400);
 
@@ -64,7 +66,7 @@ public sealed partial class LogicMailServiceOperationsProvider : IServiceOperati
             timeout.CancelAfter(TimeSpan.FromSeconds(90));
             var graph = createGraph(clientId);
             var result = retrieve
-                ? await Retrieval.RunAsync(graph, mailbox, inputs, timeout.Token)
+                ? await Retrieval.RunAsync(graph, mailbox, inputs, timeout.Token, connectionMB)
                 : await Completion.RunAsync(graph, mailbox, inputs, timeout.Token);
             result["graphHttpAttempts"] = graph.HttpAttempts;
             result["graphOperationAttempts"] = graph.OperationAttempts;
@@ -100,7 +102,7 @@ public sealed partial class LogicMailServiceOperationsProvider : IServiceOperati
     {
         var message = code switch
         {
-            "InvalidConnection" => "Check the mailbox UPN or object ID and optional managed identity client ID.",
+            "InvalidConnection" => "Check the mailbox UPN or object ID and optional identity client ID and payload limit (1–50 MB).",
             "InvalidInput" => "Check parameter names, types and limits for this action.",
             "IdentityUnavailable" => "Check the managed identity assignment and Graph access.",
             "LimitExceeded" or "ResponseTooLarge" => "Reduce the scan size or process a smaller set of files.",

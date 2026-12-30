@@ -13,7 +13,7 @@ internal static class Completion
     {
         var mark = inputs["markAsRead"];
         var folder = inputs["destinationFolderId"];
-        if (inputs["messageIds"] is not JArray ids || ids.Count > 100 ||
+        if (inputs["messageIds"] is not JArray ids || ids.Count > RetrievalLimits.MessageCeiling ||
             ids.Any(id => !GraphId.IsValid(id)) ||
             mark is not null && mark.Type != JTokenType.Boolean ||
             folder is not null && !GraphId.IsValid(folder) ||
