@@ -57,7 +57,11 @@ internal static class Retrieval
         bool excludeInline = Flag(inputs, "excludeInline");
         bool allowOutOfOrder = Flag(inputs, "allowOutOfOrder", fallback: false);
         var extensions = Strings(inputs, "allowedExtensions", 64);
-        if (extensions.Any(s => s.Length < 2 || s[0] != '.' || s.IndexOfAny(['/', '\\']) >= 0))
+        // Check the original count because Strings deduplicates entries.
+        if (inputs["allowedExtensions"] is JArray { Count: 1 } && extensions.Contains("*"))
+            extensions.Clear();
+
+        if (extensions.Any(s => s.Length < 2 || s[0] != '.' || s.IndexOfAny(['/', '\\', '*']) >= 0))
             throw new MailException("InvalidInput");
 
         var senders = Strings(inputs, "senders", 320);

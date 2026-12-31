@@ -8,6 +8,12 @@ These examples use a connection named `logicMail` and synthetic IDs and files. T
 
 **Operation ID** `retrieveMailboxAttachments` · [Parameters and return values](../README.md#retrieve-mailbox-attachments)
 
+### Allow all file extensions
+
+Omit `allowedExtensions` or use `[]` on all versions. Starting with the next release, you can also use `"allowedExtensions": ["*"]`. These options include files without an extension. Inline attachment settings, message filters and size limits still apply.
+
+Use `[".csv", ".xlsx"]` for specific suffixes. LogicMail rejects null entries, repeated or mixed wildcards and patterns such as `*.csv` or `.*` with `InvalidInput`. When generating a workflow, preserve the standalone `*` before adding dots to extensions.
+
 ### Code view
 
 The following action selects non-inline CSV files from unread emails whose subject includes the text `Invoice` followed by a space. The trigger supplies no mailbox or filter values.
