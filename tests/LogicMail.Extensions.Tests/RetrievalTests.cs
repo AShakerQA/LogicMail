@@ -240,6 +240,15 @@ public sealed class RetrievalTests
     [InlineData("{unreadOnly:'true'}")]
     [InlineData("{allowOutOfOrder:'false'}")]
     [InlineData("{allowedExtensions:['csv']}")]
+    [InlineData("{allowedExtensions:['*','.csv']}")]
+    [InlineData("{allowedExtensions:['.csv','*']}")]
+    [InlineData("{allowedExtensions:['*','*']}")]
+    [InlineData("{allowedExtensions:['*.csv']}")]
+    [InlineData("{allowedExtensions:['.*']}")]
+    [InlineData("{allowedExtensions:['.c*']}")]
+    [InlineData("{allowedExtensions:[null]}")]
+    [InlineData("{allowedExtensions:['.csv',null]}")]
+    [InlineData("{allowedExtensions:['*',null]}")]
     [InlineData("{subjectContains:'   '}")]
     [InlineData("{subjectContains:'Invoice\\n'}")]
     [InlineData("{senders:[null]}")]
@@ -541,6 +550,26 @@ public sealed class RetrievalTests
         }
         Assert.Empty(unread);
         Assert.Empty((await Poll())["attachments"]!);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{allowedExtensions:[]}")]
+    [InlineData("{allowedExtensions:['*']}")]
+    [InlineData("{allowedExtensions:[' * ']}")]
+    public async Task UnrestrictedExtensionsIncludeExtensionlessFilesAndStillSkipInline(string input)
+    {
+        var graph = new FakeGraph();
+        graph.Pages.Enqueue(Page(Message("m1")));
+        graph.Read = url => url.Contains('?')
+            ? Ok(Page(FileItem("a", name: "README"), FileItem("b", name: "report.pdf"), FileItem("c", inline: true)))
+            : url.EndsWith("/a", StringComparison.Ordinal)
+                ? Ok(FileItem("a", name: "README", content: "QQ=="))
+                : Ok(FileItem("b", name: "report.pdf", content: "Qg=="));
+
+        var result = await Run(graph, JObject.Parse(input));
+        Assert.Equal(2, result["attachments"]!.Count());
+        Assert.Equal("m1", (string?)Assert.Single(result["messageIds"]!));
     }
 
     [Fact]

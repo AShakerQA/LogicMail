@@ -67,7 +67,7 @@ All retrieval parameters are optional. Under **Advanced parameters**, select **S
 | **Folder ID** | `folderId` | string | `inbox` | Folder ID or [well-known folder name](https://learn.microsoft.com/graph/api/resources/mailfolder#well-known-folder-names). |
 | **Unread only** | `unreadOnly` | boolean | `true` | Select unread messages. Retrieval leaves their read state unchanged. |
 | **Exclude inline files** | `excludeInline` | boolean | `true` | Skip inline files such as signature images. |
-| **Allowed extensions** | `allowedExtensions` | string[] | `[]` | Up to 100 case-insensitive suffixes, including the dot. For example, `[".csv", ".xlsx"]`. |
+| **Allowed extensions** | `allowedExtensions` | string[] | `[]` | Up to 100 case-insensitive suffixes, including the dot. For example, `[".csv", ".xlsx"]`. Omit the field or use `[]` for all filenames. The next release also accepts `["*"]` alone. |
 | **From addresses** | `senders` | string[] | `[]` | Up to 100 exact From addresses. Case is ignored. |
 | **Subject contains** | `subjectContains` | string | — | Case-insensitive literal substring, up to 256 characters. Spaces count, so `"Invoice "` matches `Invoice 42` and excludes `InvoiceSummary`. |
 | **Messages per page** | `pageSize` | integer | `25` | 1–100 messages per Graph page. |
